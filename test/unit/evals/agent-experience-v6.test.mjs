@@ -70,20 +70,20 @@ test("standing prompt deletion counterfactual protects the known group user/bot 
 
 test("standing prompt deletion counterfactual protects the ordinary current-Inbox exact reply recipe", () => {
   const prompt = new ContextPromptBuilder().build({ agentId: "cli_eval", runtime: "pi" }).content;
-  assert.match(prompt, /source's thread membership.*structural Inbox fact.*not a guess/i);
+  assert.match(prompt, /A message is in a thread when its Inbox target is `thread:<chat_id>:<thread_id>` or the polled message carries a `thread_id`: a structural fact, not a guess\. Every reply to a message inside a thread, whatever its form, stays in that thread\./);
   assert.match(prompt,
     /messages-reply --message-id <real_om_message_id> --text '<exact_body_as_one_literal_argument>'/i);
   assert.match(prompt,
-    /source in the main chat stream, the same recipe without `--reply-in-thread` replies in the main chat stream/i);
-  assert.match(prompt,
-    /main chat stream starts a thread on it with `--reply-in-thread` follows your own instructions such as AGENTS\.md; without one, reply in the main chat stream/i);
+    /source in the main chat stream, the same recipe without `--reply-in-thread` replies in the main chat stream, and with it starts a thread on that message\./i);
+  // Where a main-chat reply goes is the Agent's call: the prompt names no default and no judgement rule.
+  assert.doesNotMatch(prompt, /without one, reply in the main chat stream|follows your own instructions such as AGENTS\.md/);
 });
 
 test("standing prompt deletion counterfactual protects the thread reply recipe and leaves the main-chat thread choice to the Agent", () => {
   const prompt = new ContextPromptBuilder().build({ agentId: "cli_eval", runtime: "pi" }).content;
-  assert.match(prompt, /Every reply to a message inside a thread, whether card, text, or attachment, stays in that thread/);
+  assert.match(prompt, /Every reply to a message inside a thread, whatever its form, stays in that thread/);
   assert.match(prompt,
-    /source as a thread.*reply in that thread with .*messages-reply --message-id <real_om_message_id> --text '<exact_body_as_one_literal_argument>' --reply-in-thread --json/i);
+    /For a source in a thread, the reply recipe after the required poll is .*messages-reply --message-id <real_om_message_id> --text '<exact_body_as_one_literal_argument>' --reply-in-thread --json/i);
   assert.doesNotMatch(prompt, /Use the .--reply-in-thread. recipe only when|Never invent a topic request|no explicit in-thread request|for work that needs back-and-forth|short conclusion the whole group needs/i);
   assert.match(prompt,
     /exactly one post-poll.*model tool call.*must not.*skill.*reference.*help.*discovery/i);

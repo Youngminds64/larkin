@@ -22,9 +22,10 @@ function buildPrompt(runtime = "pi") {
 test("standing prompt teaches the real Feishu mention element in both reply modes", () => {
   for (const replyMode of ["cli", "card"]) {
     const prompt = new ContextPromptBuilder({ replyMode }).build({ agentId: "cli_eval", runtime: "pi" }).content;
-    // 正文里的 <at user_id="..."></at> 才会被飞书当作 mention；卡片文字和纯文本 @ 都不会唤醒对方。
+    // 正文里的 <at user_id="..."></at> 才会被飞书当作 mention；纯文本 @ 不会唤醒对方，卡片文字的说明只在卡片模式里。
     assert.match(prompt, /`--text` or `--markdown` body contains `<at user_id="<open_id>"><\/at>`, with the open_id from a contact or chat-member lookup/, replyMode);
-    assert.match(prompt, /only form Feishu delivers as a mention; card text and a plain `@name` read as ordinary words/, replyMode);
+    assert.match(prompt, /only form Feishu delivers as a mention; a plain `@name` reads as ordinary words/, replyMode);
+    assert.equal(/Card text cannot @mention anyone/.test(prompt), replyMode === "card", replyMode);
     assert.match(prompt, /@mention another Agent only when it needs to act again/, replyMode);
     assert.doesNotMatch(prompt, /--msg-type post|There is no cooldown or frequency gate/, replyMode);
   }
@@ -36,7 +37,7 @@ test("deletion counterfactual: the guidance constant is the only source of the m
     assert.equal(prompt.split(line).length - 1, 1, `guidance line must occur once: ${line.slice(0, 80)}`);
   }
   const remainder = MENTION_GUIDANCE.reduce((text, line) => text.replaceAll(line, ""), prompt);
-  for (const phrase of [/<at user_id=/, /only form Feishu delivers as a mention/, /plain `@name`/]) {
+  for (const phrase of [/<at user_id=/, /only form Feishu delivers as a mention/, /plain `@name` reads/]) {
     assert.equal(phrase.test(remainder), false, `phrase survived without the guidance constant: ${phrase}`);
   }
 });

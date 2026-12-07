@@ -449,7 +449,7 @@ test("standing prompt owns collaboration, delivery, safety, and the sole larkin 
   assert.match(prompt, /user-meaningful phase.*phase changes.*delay.*user action.*blocker/i);
   assert.match(prompt, /Do not repeat.*report every tool call.*thinking.*credentials.*raw tool output.*internal paths/i);
   assert.match(prompt, /completion.*inability to continue.*user action.*through Larkin.*final_answer alone/i);
-  assert.match(prompt, /irreversible action.*recall.*deletion.*state the intended action and target in your reply text/i);
+  assert.match(prompt, /irreversible action.*recall.*deletion.*state the intended action and target in your reply\./i);
   assert.match(prompt, /config --help.*never edit config\.json directly/i);
   assert.match(prompt, /One Feishu App ID maps to one Agent/i);
   assert.match(prompt, /only production runtime path.*second runtime.*legacy daemon/i);

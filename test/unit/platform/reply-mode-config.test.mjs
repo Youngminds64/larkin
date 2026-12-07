@@ -127,23 +127,32 @@ test("card prompt states once how to answer a group message that does not @ the 
   assert.ok(!card.includes("回复方式"), "card prompt still points at the removed per-message note");
 });
 
-test("the standing prompt is the common block followed by the session's mode block", () => {
+test("the standing prompt is the common block plus the session's mode block, each rule at its reading place", () => {
   const input = { agentId: APP, name: "小助手", runtime: "codex" };
   const parts = new ContextPromptBuilder().buildParts(input);
+  const lines = (text) => text.split("\n").filter(Boolean);
   for (const replyMode of ["cli", "card"]) {
     const prompt = new ContextPromptBuilder({ replyMode }).build(input).content;
-    assert.equal(prompt, `${parts.common}\n\n${parts[replyMode]}\n`, replyMode);
+    // The session gets exactly the common block's lines and its mode block's lines, nothing else.
+    assert.deepEqual(lines(prompt).sort(), [...lines(parts.common), ...lines(parts[replyMode])].sort(), replyMode);
+    // One H1; the mode's delivery rules come before the shared Replying rules; the closing line stays last.
+    assert.equal(prompt.match(/^# /gm)?.length, 1, replyMode);
+    const delivery = replyMode === "card" ? "## Card replies" : "## Delivery";
+    assert.ok(prompt.indexOf(delivery) > prompt.indexOf("## Collaboration") && prompt.indexOf(delivery) < prompt.indexOf("## Replying"), replyMode);
+    assert.match(prompt, /Project instructions and memory remain owned by the runtime's native workspace discovery\.\n$/, replyMode);
   }
+  const cli = new ContextPromptBuilder({ replyMode: "cli" }).build(input).content;
+  assert.ok(cli.indexOf("## Feishu command recipes") > cli.indexOf("## Feishu docs command map"), "cli recipes follow the command maps");
   assert.match(parts.common, /^# Larkin standing instructions\n/);
-  assert.match(parts.cli, /^# Command-reply mode\n/);
-  assert.match(parts.card, /^# Card reply mode\n/);
+  assert.match(parts.cli, /^## Delivery\n[\s\S]*\n## Feishu command recipes\n/);
+  assert.match(parts.card, /^## Card replies\n/);
   // Each rule lives in one block: no rule line of a mode block repeats a common line or the other mode's line.
   const rules = (block) => block.split("\n").filter((line) => line && !line.startsWith("#"));
   const common = new Set(rules(parts.common));
-  const cli = new Set(rules(parts.cli));
-  for (const line of cli) assert.ok(!common.has(line), `cli block repeats a common rule: ${line.slice(0, 80)}`);
+  const cliRules = new Set(rules(parts.cli));
+  for (const line of cliRules) assert.ok(!common.has(line), `cli block repeats a common rule: ${line.slice(0, 80)}`);
   for (const line of rules(parts.card)) {
-    assert.ok(!common.has(line) && !cli.has(line), `card block repeats a rule: ${line.slice(0, 80)}`);
+    assert.ok(!common.has(line) && !cliRules.has(line), `card block repeats a rule: ${line.slice(0, 80)}`);
   }
   // Card-only and cli-only material stays in its block.
   for (const cardOnly of ["Card replies:", "steps panel", "`mentions_you: false`"]) {
@@ -176,13 +185,17 @@ test("both modes state the shared rules once, in the card wording", () => {
     // The docs map no longer claims to be exhaustive; one statement says the lists are the common subset.
     assert.doesNotMatch(prompt, /only through these|absent from this map/, replyMode);
     once("passes every official lark-cli command through");
-    // Thread placement keeps only the hard fact; the main-chat choice belongs to the Agent's own instructions.
-    assert.match(prompt, /Every reply to a message inside a thread, whether card, text, or attachment, stays in that thread\. Whether a command reply to a message in the main chat stream starts a thread on it with `--reply-in-thread` follows your own instructions such as AGENTS\.md; without one, reply in the main chat stream\./, replyMode);
+    // Thread placement keeps only the hard fact; where a main-chat reply goes is the Agent's call, with no default.
+    assert.match(prompt, /A message is in a thread when its Inbox target is `thread:<chat_id>:<thread_id>` or the polled message carries a `thread_id`: a structural fact, not a guess\. Every reply to a message inside a thread, whatever its form, stays in that thread\.\n/, replyMode);
+    assert.doesNotMatch(prompt, /without one, reply in the main chat stream|follows your own instructions such as AGENTS\.md|whether card, text, or attachment/, replyMode);
+    // Wording that holds only for cards stays in the card block.
+    assert.doesNotMatch(prompt, /in your reply text|card text and a plain/, replyMode);
+    assert.equal(prompt.includes("that text would become a card"), replyMode === "card", replyMode);
   }
   const card = new ContextPromptBuilder({ replyMode: "card" }).build(input).content;
   assert.ok(card.includes("`mentions_you: true`"), "card replies are keyed on the mention field");
   const mentions = card.split("\n").find((line) => line.startsWith("Mentions:")) ?? "";
-  for (const fact of ["a person or an Agent", "`<at user_id=\"<open_id>\"></at>`", "card text and a plain `@name` read as ordinary words"]) {
+  for (const fact of ["a person or an Agent", "`<at user_id=\"<open_id>\"></at>`", "a plain `@name` reads as ordinary words"]) {
     assert.ok(mentions.includes(fact), `mention rule lost: ${fact}`);
   }
 });

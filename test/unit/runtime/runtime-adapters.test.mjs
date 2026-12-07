@@ -273,10 +273,14 @@ test("default context prompt consumes the Agent CLI manifest", () => {
   assert.match(prompt.content, /inner read.*replaces.*separate.*history read/i);
   assert.match(prompt.content, /must not.*unquoted.*substitution.*`eval`.*`echo`.*`2>&1`.*temporary/i);
   assert.match(prompt.content,
-    /source's thread membership is a structural Inbox fact, not a guess.*reply in that thread with .*messages-reply --message-id <real_om_message_id> --text '<exact_body_as_one_literal_argument>' --reply-in-thread --json.; replace the placeholders only with the real .om_. id returned by that poll and the unchanged exact literal\. For a source in the main chat stream, the same recipe without .--reply-in-thread. replies in the main chat stream\./i);
+    /For a source in a thread, the reply recipe after the required poll is .*messages-reply --message-id <real_om_message_id> --text '<exact_body_as_one_literal_argument>' --reply-in-thread --json.; replace the placeholders only with the real .om_. id returned by that poll and the unchanged exact literal\. For a source in the main chat stream, the same recipe without .--reply-in-thread. replies in the main chat stream, and with it starts a thread on that message\./i);
+  assert.match(prompt.content, /A message is in a thread when its Inbox target is `thread:<chat_id>:<thread_id>` or the polled message carries a `thread_id`: a structural fact, not a guess\. Every reply to a message inside a thread, whatever its form, stays in that thread\./);
   assert.doesNotMatch(prompt.content, /Use the .--reply-in-thread. recipe only when|Never invent a topic request|never from wording alone|no explicit in-thread request|for work that needs back-and-forth/i);
   assert.match(prompt.content,
-    /exactly one post-poll.*model tool call.*must not.*skill.*reference.*help.*discovery.*freshness notice.*advisory.*must not cause a duplicate send/i);
+    /exactly one post-poll.*model tool call.*must not.*skill.*reference.*help.*discovery.*two total model tool calls including the poll/i);
+  // The freshness rule is stated once, in Replying.
+  assert.equal(prompt.content.split("larkin_notice").length - 1, 1);
+  assert.doesNotMatch(prompt.content, /freshness notice is advisory/);
   assert.match(prompt.content,
     /larkin im \+messages-send --chat-id <confirmed_chat_id> --text '<exact_body_as_one_literal_argument>' --json/i);
   assert.match(prompt.content, /complete canonical exact send and reply paths.*must not.*messages-send --help.*messages-reply --help/i);
