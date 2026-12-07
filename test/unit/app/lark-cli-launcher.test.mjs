@@ -286,6 +286,31 @@ test("guarded writes preserve provider bytes before an advisory freshness observ
   } finally { fs.rmSync(f.root, { recursive: true, force: true }); }
 });
 
+test("card patch runs as bot without --idempotency-key, which official messages patch rejects", () => {
+  const f = fixture();
+  try {
+    f.store.appendNdjson("inbox", { message_id: "om_card_patch", chat_id: "oc_card_patch", content: "card" });
+    f.store.pollInbox({ target: "chat:oc_card_patch", limit: 1 });
+    f.setWriteResult({ status: 0, signal: null, output: [], pid: 1,
+      stdout: `${JSON.stringify({ ok: true, identity: "bot", data: {} })}\n`, stderr: "", error: undefined });
+    const data = JSON.stringify({ content: JSON.stringify({ schema: "2.0", body: { elements: [] } }) });
+    const patched = f.run(["im", "messages", "patch", "--message-id", "om_card_patch", "--data", data]);
+    assert.equal(patched.code, 0, patched.stderr);
+    const native = f.calls.find((call) => call.args[3] === "patch").args.slice(1);
+    assert.deepEqual(native, ["im", "messages", "patch", "--message-id", "om_card_patch", "--data", data, "--as", "bot"]);
+
+    f.calls.length = 0;
+    const withKey = f.run(["im", "messages", "patch", "--message-id", "om_card_patch", "--data", data, "--idempotency-key", "agent-key"]);
+    assert.equal(withKey.code, 0, withKey.stderr);
+    assert.equal(f.calls.find((call) => call.args[3] === "patch").args.includes("--idempotency-key"), false);
+
+    f.calls.length = 0;
+    f.run(["im", "+messages-reply", "--message-id", "om_card_patch", "--text", "reply"]);
+    assert.equal(f.calls.find((call) => call.args[2] === "+messages-reply").args.includes("--idempotency-key"), true,
+      "+messages-reply keeps its provider idempotency key");
+  } finally { fs.rmSync(f.root, { recursive: true, force: true }); }
+});
+
 test("guarded IM bodies normalize literal escaped newlines and tabs before provider delivery", () => {
   const f = fixture();
   try {
