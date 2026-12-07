@@ -200,15 +200,16 @@ test("both modes state the shared rules once, in the card wording", () => {
   }
 });
 
-test("a card interaction needs no text acknowledgement in either mode; a cli text acknowledgement needs a closing outcome", () => {
+test("a card interaction is answered by the card patch in both modes; a cli text opens a loop the Agent closes", () => {
   const input = { agentId: APP, runtime: "codex" };
   const card = new ContextPromptBuilder({ replyMode: "card" }).build(input).content;
   const cli = new ContextPromptBuilder({ replyMode: "cli" }).build(input).content;
   for (const prompt of [card, cli]) {
-    assert.match(prompt, /already seen 收到，处理中 and a processing reaction on the card, so send no acknowledgement of your own\. Handle the interaction, then show its outcome by updating that card/);
+    assert.match(prompt, /already sees 收到，处理中 and a processing reaction on that card, so the updated card is your whole answer: handle the interaction, then patch that card/);
   }
-  const closing = "an in-place card update (`im messages patch`) posts nothing new there, so after such a text also reply there with a one-line outcome";
-  assert.ok(cli.includes(closing), "cli Delivery must close a text acknowledgement with an outcome message");
-  assert.ok(cli.indexOf(closing) > cli.indexOf("final_answer alone is not delivery"), "the closing rule sits next to the delivery rule");
-  assert.ok(!card.includes(closing), "card mode streams its own reply and keeps the rule out");
+  const loop = "Every text you send about a request opens a loop; close it with a later Larkin message in the same conversation";
+  const patch = "A card patch changes an earlier message and adds nothing new at the bottom of that conversation, so after a text, close the loop with a one-line reply even when the card already shows the result. final_answer alone is not delivery.";
+  assert.ok(cli.includes(loop) && cli.includes(patch), "cli Delivery states the loop rule once");
+  assert.equal(cli.split("final_answer alone is not delivery").length, 2, "the delivery rule is stated in one place");
+  assert.ok(!card.includes(loop), "card mode streams its own reply and keeps the loop rule out");
 });
