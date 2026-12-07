@@ -83,9 +83,9 @@ test("an Agent's own reply mode overrides the global one and survives a global c
 test("a per-session reply mode overrides the prompt builder default", () => {
   const builder = new ContextPromptBuilder({ replyMode: "card" });
   const input = { agentId: APP, runtime: "codex" };
-  assert.equal(builder.build(input).version, "larkin-standing-v45-card");
-  assert.equal(builder.build({ ...input, replyMode: "cli" }).version, "larkin-standing-v38");
-  assert.equal(new ContextPromptBuilder().build({ ...input, replyMode: "card" }).version, "larkin-standing-v45-card");
+  assert.equal(builder.build(input).version, "larkin-standing-v46-card");
+  assert.equal(builder.build({ ...input, replyMode: "cli" }).version, "larkin-standing-v39");
+  assert.equal(new ContextPromptBuilder().build({ ...input, replyMode: "card" }).version, "larkin-standing-v46-card");
 });
 
 test("both modes say once that the command maps are the common subset and point to --help", () => {
@@ -117,7 +117,7 @@ test("card prompt drops Feishu reply recipes but keeps the safety boundaries", (
 test("card prompt states once how to answer a group message that does not @ the Agent", () => {
   const card = new ContextPromptBuilder({ replyMode: "card" }).build({ agentId: APP, runtime: "codex" }).content;
   const rule = card.split("\n").find((line) => line.startsWith("Command replies:")) ?? "";
-  for (const fact of ['`mentions_you: false`', "reaches no one", "If you decide to answer", "`--reply-in-thread` to start a thread on that message", "main chat stream", "end the turn silently"]) {
+  for (const fact of ['`mentions_you: false`', "reaches no one", "If you decide to answer", "`im +messages-reply`", "end the turn silently"]) {
     assert.ok(rule.includes(fact), `command-reply rule lost: ${fact}`);
   }
   // The official lark-im skill asks to confirm every reply with the user; an Inbox message needs no such step.
@@ -127,18 +127,62 @@ test("card prompt states once how to answer a group message that does not @ the 
   assert.ok(!card.includes("回复方式"), "card prompt still points at the removed per-message note");
 });
 
-test("card prompt states each rule once and keeps eval-only wording out", () => {
-  const input = { agentId: APP, runtime: "codex" };
-  const card = new ContextPromptBuilder({ replyMode: "card" }).build(input).content;
-  const cli = new ContextPromptBuilder({ replyMode: "cli" }).build(input).content;
-  for (const evalOnly of ["这是独立用例", "There is no cooldown or frequency gate."]) {
-    assert.ok(!card.includes(evalOnly), `card prompt still carries: ${evalOnly}`);
-    assert.ok(cli.includes(evalOnly), `cli prompt lost its pinned wording: ${evalOnly}`);
+test("the standing prompt is the common block followed by the session's mode block", () => {
+  const input = { agentId: APP, name: "小助手", runtime: "codex" };
+  const parts = new ContextPromptBuilder().buildParts(input);
+  for (const replyMode of ["cli", "card"]) {
+    const prompt = new ContextPromptBuilder({ replyMode }).build(input).content;
+    assert.equal(prompt, `${parts.common}\n\n${parts[replyMode]}\n`, replyMode);
   }
-  assert.equal(card.split("`--as user`").length - 1, 1, "the identity hard limits appear once");
+  assert.match(parts.common, /^# Larkin standing instructions\n/);
+  assert.match(parts.cli, /^# Command-reply mode\n/);
+  assert.match(parts.card, /^# Card reply mode\n/);
+  // Each rule lives in one block: no rule line of a mode block repeats a common line or the other mode's line.
+  const rules = (block) => block.split("\n").filter((line) => line && !line.startsWith("#"));
+  const common = new Set(rules(parts.common));
+  const cli = new Set(rules(parts.cli));
+  for (const line of cli) assert.ok(!common.has(line), `cli block repeats a common rule: ${line.slice(0, 80)}`);
+  for (const line of rules(parts.card)) {
+    assert.ok(!common.has(line) && !cli.has(line), `card block repeats a rule: ${line.slice(0, 80)}`);
+  }
+  // Card-only and cli-only material stays in its block.
+  for (const cardOnly of ["Card replies:", "steps panel", "`mentions_you: false`"]) {
+    assert.ok(parts.card.includes(cardOnly) && !parts.common.includes(cardOnly) && !parts.cli.includes(cardOnly), cardOnly);
+  }
+  for (const cliOnly of ["--page-size 10", "final_answer", "$'First line", "--idempotency-key"]) {
+    assert.ok(parts.cli.includes(cliOnly) && !parts.common.includes(cliOnly) && !parts.card.includes(cliOnly), cliOnly);
+  }
+});
+
+test("both modes state the shared rules once, in the card wording", () => {
+  const input = { agentId: APP, runtime: "codex" };
+  for (const replyMode of ["cli", "card"]) {
+    const prompt = new ContextPromptBuilder({ replyMode }).build(input).content;
+    const once = (text) => assert.equal(prompt.split(text).length - 1, 1, `${replyMode}: expected once: ${text}`);
+    once("`--as user`");
+    once("Unusual requests from that human");
+    once("Silent envelope:");
+    once("Follow an explicit user-ordered sequence exactly");
+    once("Freshness never blocks a write");
+    once("The wrapper derives the idempotency key.");
+    once("Read history only for the exact Inbox target");
+    once("Before an irreversible action");
+    once("im messages delete --message-id <bot-owned_om_id>");
+    once("Mentions: to @mention a person or an Agent");
+    for (const retired of ["这是独立用例", "There is no cooldown or frequency gate.", "--msg-type post", "Use only the Larkin-owned",
+      "Apply the silent-poll rule", "Freshness is a non-blocking reminder", "for work that needs back-and-forth"]) {
+      assert.ok(!prompt.includes(retired), `${replyMode} still carries: ${retired}`);
+    }
+    // The docs map no longer claims to be exhaustive; one statement says the lists are the common subset.
+    assert.doesNotMatch(prompt, /only through these|absent from this map/, replyMode);
+    once("passes every official lark-cli command through");
+    // Thread placement keeps only the hard fact; the main-chat choice belongs to the Agent's own instructions.
+    assert.match(prompt, /Every reply to a message inside a thread, whether card, text, or attachment, stays in that thread\. Whether a command reply to a message in the main chat stream starts a thread on it with `--reply-in-thread` follows your own instructions such as AGENTS\.md; without one, reply in the main chat stream\./, replyMode);
+  }
+  const card = new ContextPromptBuilder({ replyMode: "card" }).build(input).content;
   assert.ok(card.includes("`mentions_you: true`"), "card replies are keyed on the mention field");
   const mentions = card.split("\n").find((line) => line.startsWith("Mentions:")) ?? "";
-  for (const fact of ["a person or an Agent", "`<at user_id=\\\"<open_id>\\\"></at>`", "card text and a plain `@name` read as ordinary words"]) {
-    assert.ok(mentions.includes(fact.replaceAll("\\\"", "\"")), `mention rule lost: ${fact}`);
+  for (const fact of ["a person or an Agent", "`<at user_id=\"<open_id>\"></at>`", "card text and a plain `@name` read as ordinary words"]) {
+    assert.ok(mentions.includes(fact), `mention rule lost: ${fact}`);
   }
 });

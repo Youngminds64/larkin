@@ -25,11 +25,16 @@ test("dashboard standing prompt matches what the Runtime host gives a new sessio
     assert.equal(card.replyMode, "card");
     assert.equal(card.runtime, "codex");
     assert.equal(card.content, new ContextPromptBuilder({ replyMode: "card" }).build({ agentId, name: "小助手", runtime: "codex" }).content);
+    // The view splits the same prompt into its blocks: common plus the current mode's block is what the session receives.
+    assert.deepEqual(card.blocks, new ContextPromptBuilder().buildParts({ agentId, name: "小助手", runtime: "codex" }));
+    assert.equal(card.content, `${card.blocks.common}\n\n${card.blocks.card}\n`);
+    assert.deepEqual(card.versions, { cli: LARKIN_STANDING_PROMPT_VERSION, card: LARKIN_CARD_STANDING_PROMPT_VERSION });
 
     // Without a configured mode the Runtime defaults to CLI replies; LARKIN_REPLY_MODE=card opts in.
     const cli = standingPromptView({ agents: { [agentId]: agent } }, agentId, {});
     assert.equal(cli.version, LARKIN_STANDING_PROMPT_VERSION);
     assert.equal(cli.replyMode, "cli");
+    assert.equal(cli.content, `${cli.blocks.common}\n\n${cli.blocks.cli}\n`);
     assert.equal(standingPromptView({ agents: { [agentId]: agent } }, agentId, { LARKIN_REPLY_MODE: "card" }).version, LARKIN_CARD_STANDING_PROMPT_VERSION);
 
     fs.rmSync(path.join(stateDir, "bot-identity.json"));
