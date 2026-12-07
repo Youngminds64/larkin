@@ -84,7 +84,7 @@ test("a per-session reply mode overrides the prompt builder default", () => {
   const builder = new ContextPromptBuilder({ replyMode: "card" });
   const input = { agentId: APP, runtime: "codex" };
   assert.equal(builder.build(input).version, "larkin-standing-v43-card");
-  assert.equal(builder.build({ ...input, replyMode: "cli" }).version, "larkin-standing-v36");
+  assert.equal(builder.build({ ...input, replyMode: "cli" }).version, "larkin-standing-v37");
   assert.equal(new ContextPromptBuilder().build({ ...input, replyMode: "card" }).version, "larkin-standing-v43-card");
 });
 
