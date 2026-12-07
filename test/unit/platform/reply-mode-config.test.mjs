@@ -83,9 +83,9 @@ test("an Agent's own reply mode overrides the global one and survives a global c
 test("a per-session reply mode overrides the prompt builder default", () => {
   const builder = new ContextPromptBuilder({ replyMode: "card" });
   const input = { agentId: APP, runtime: "codex" };
-  assert.equal(builder.build(input).version, "larkin-standing-v47-card");
-  assert.equal(builder.build({ ...input, replyMode: "cli" }).version, "larkin-standing-v40");
-  assert.equal(new ContextPromptBuilder().build({ ...input, replyMode: "card" }).version, "larkin-standing-v47-card");
+  assert.equal(builder.build(input).version, "larkin-standing-v48-card");
+  assert.equal(builder.build({ ...input, replyMode: "cli" }).version, "larkin-standing-v41");
+  assert.equal(new ContextPromptBuilder().build({ ...input, replyMode: "card" }).version, "larkin-standing-v48-card");
 });
 
 test("both modes say once that the command maps are the common subset and point to --help", () => {
@@ -198,4 +198,17 @@ test("both modes state the shared rules once, in the card wording", () => {
   for (const fact of ["a person or an Agent", "`<at user_id=\"<open_id>\"></at>`", "a plain `@name` reads as ordinary words"]) {
     assert.ok(mentions.includes(fact), `mention rule lost: ${fact}`);
   }
+});
+
+test("a card interaction needs no text acknowledgement in either mode; a cli text acknowledgement needs a closing outcome", () => {
+  const input = { agentId: APP, runtime: "codex" };
+  const card = new ContextPromptBuilder({ replyMode: "card" }).build(input).content;
+  const cli = new ContextPromptBuilder({ replyMode: "cli" }).build(input).content;
+  for (const prompt of [card, cli]) {
+    assert.match(prompt, /already seen 收到，处理中 and a processing reaction on the card, so send no acknowledgement of your own\. Handle the interaction, then show its outcome by updating that card/);
+  }
+  const closing = "an in-place card update (`im messages patch`) posts nothing new there, so after such a text also reply there with a one-line outcome";
+  assert.ok(cli.includes(closing), "cli Delivery must close a text acknowledgement with an outcome message");
+  assert.ok(cli.indexOf(closing) > cli.indexOf("final_answer alone is not delivery"), "the closing rule sits next to the delivery rule");
+  assert.ok(!card.includes(closing), "card mode streams its own reply and keeps the rule out");
 });

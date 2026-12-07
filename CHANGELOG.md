@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.5.48
+
+The standing prompt now closes the loop on acknowledgements. A card interaction is already acknowledged by the toast 「收到，处理中」 and a processing reaction on the card, so the interaction rule now tells the Agent to send no acknowledgement of its own and to show the outcome by updating that card. In `cli` mode, a new Delivery rule makes a text acknowledgement optional, to be sent only when the work will clearly take a while, because Larkin already puts a processing reaction on a direct message or a message that @mentions the Agent. Any text the Agent sends about a request must be followed by a message with its outcome in the same conversation, and an in-place card update does not count, since it posts nothing new there.
+
+Before this, an Agent could reply 「收到，我先核对」 in a thread and then only update its card in place, so the thread ended on the acknowledgement and the work looked stuck. The long-running IM eval adds two scenarios. In `card-interaction-no-text-ack`, the only outcome is the card update. In `text-ack-closed-after-card-update`, a text sent before the card update must be followed by a text outcome. Standing prompt `larkin-standing-v41`, card mode `larkin-standing-v48-card`.
+
 ## 0.5.47
 
 An Agent can now upload a file as a spreadsheet attachment. Larkin's lark-cli gate refused every raw `lark-cli api` call ("generic API 会旁路 Runtime identity/freshness policy"), and official lark-cli has no typed command for the sheet attachment upload, since `drive +upload` only targets a folder or a wiki node. The gate now lets exactly one raw call through: `api POST /open-apis/drive/v1/medias/upload_all` with `--file` and an inline `--data` JSON object whose `parent_type` is `sheet_file` and whose `parent_node` is the spreadsheet token. The returned file token is then written with `sheets +cells-set` as `type=attachment`. The call is passed through unchanged and runs as the bot. Only `--as`, `--format`, `--json`, `--jq`, and `--dry-run` may accompany it. Any other method, path, parent_type, `--data @file` or stdin, `--params`, `--output`, or extra argument is refused as before, and so is every other raw API call.
