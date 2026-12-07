@@ -23,7 +23,7 @@ export const LARKIN_STANDING_PROMPT_VERSION = "larkin-standing-v37";
  * Card mode keeps only Feishu safety boundaries (wrapper-only identity, real om_ ids, same thread,
  * freshness, duplicates, recall); command recipes are left to the official lark-cli skills.
  */
-export const LARKIN_CARD_STANDING_PROMPT_VERSION = "larkin-standing-v43-card";
+export const LARKIN_CARD_STANDING_PROMPT_VERSION = "larkin-standing-v44-card";
 
 /**
  * Pi 长命令引导的唯一来源。仅在当前工具列表出现 tmux-backed bash 时适用；
@@ -321,9 +321,7 @@ export class ContextPromptBuilder {
       `To change an existing document, fetch its current content first, then run \`${executable} docs +update --doc <doc_url_or_token> --command <command> --json\`. For a simple inline replacement use \`--command str_replace --pattern '<exact_old>' --content '<exact_new>'\`. To append, use \`--command append --content '<exact_body>'\`. Use \`--command overwrite\` only when the user explicitly asks to replace the whole document. If the fetch fails or the scope is missing, fail closed and do not write from memory.`,
       `- Documents: ${FEISHU_DOCS_COMMANDS.map((suffix) => `\`${executable} ${suffix}\``).join(", ")}.`,
       "",
-      cardMode
-        ? "Use only the Larkin commands listed here. Project instructions and memory remain owned by the runtime's native workspace discovery."
-        : "Do not invent Larkin commands that are absent from this list. Project instructions and memory remain owned by the runtime's native workspace discovery.",
+      `The commands above are the common ones, not the full set: \`${executable}\` passes every official lark-cli command through, such as \`${executable} sheets +cells-get\` or \`${executable} im +chat-members-list\`. When unsure whether a command or flag exists, run \`${executable} <service> --help\` first and use what it lists. Project instructions and memory remain owned by the runtime's native workspace discovery.`,
     ].filter((line, index, all) => line !== "" || (index > 0 && all[index - 1] !== ""));
     const content = `${sections.join("\n").trim()}\n`;
     return {

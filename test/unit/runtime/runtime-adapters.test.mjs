@@ -212,7 +212,8 @@ test("default context prompt consumes the Agent CLI manifest", () => {
   assert.match(prompt.content, /`larkin docs \+create`/);
   assert.match(prompt.content, /`larkin docs \+update`/);
   assert.match(prompt.content, /`larkin docs \+fetch`/);
-  assert.match(prompt.content, /Do not invent Larkin commands that are absent from this list/);
+  assert.match(prompt.content, /The commands above are the common ones, not the full set: `larkin` passes every official lark-cli command through, such as `larkin sheets \+cells-get` or `larkin im \+chat-members-list`\. When unsure whether a command or flag exists, run `larkin <service> --help` first and use what it lists\./);
+  assert.doesNotMatch(prompt.content, /Do not invent Larkin commands that are absent from this list/);
   assert.doesNotMatch(prompt.content, /larkin (?:message|channel|attachment|server|task claim)\b/);
   assert.match(prompt.content, /Only a real Feishu `message_id` beginning with `om_`/);
   assert.match(prompt.content, /`rem_`, `redeliver_`.*synthetic ID must never be replied to/);
