@@ -399,16 +399,14 @@ test("a reply to a real group message outside the Inbox is bound through the bot
     assert.ok(lookup, "the message is looked up on Feishu");
     assert.equal(lookup[lookup.indexOf("--message-ids") + 1], "om_old_ticket");
     assert.equal(lookup[lookup.indexOf("--as") + 1], "bot");
-    const membership = trace.find((args) => args[1] === "+chat-members-list");
-    assert.ok(membership, "the bot's membership in the message's chat is confirmed");
-    assert.equal(membership[membership.indexOf("--chat-id") + 1], "oc_ticket_room");
-    assert.equal(membership[membership.indexOf("--as") + 1], "bot");
+    assert.equal(trace.some((args) => args[1] === "+chat-members-list"), false,
+      "membership is Feishu's call at reply time; Larkin does not pre-check it");
     const writes = trace.filter((args) => args[1] === "+messages-reply");
     assert.equal(writes.length, 1);
     assert.deepEqual(writes[0].slice(0, 6), ["im", "+messages-reply", "--message-id", "om_old_ticket", "--reply-in-thread", "--text"]);
     assert.equal(writes[0][writes[0].indexOf("--as") + 1], "bot");
     assert.ok(writes[0].includes("--idempotency-key"), "the reply keeps its provider idempotency key");
-    assert.ok(trace.indexOf(lookup) < trace.indexOf(writes[0]) && trace.indexOf(membership) < trace.indexOf(writes[0]));
+    assert.ok(trace.indexOf(lookup) < trace.indexOf(writes[0]));
     assert.equal(f.store.resolveInboxMessageTarget("om_ticket_reply"), "thread:oc_ticket_room:omt_ticket_thread",
       "the sent reply is anchored to the original thread");
     const notice = result.stderr.split("\n").find((line) => line.includes("newer_messages"));
@@ -439,7 +437,7 @@ test("a reply to a real chat message outside the Inbox and outside any thread bi
   } finally { fs.rmSync(f.root, { recursive: true, force: true }); }
 });
 
-test("a reply outside the Inbox is refused, naming why, when Feishu cannot confirm the message or the bot's membership", () => {
+test("a reply outside the Inbox is refused, naming why, when the bot's +messages-mget cannot confirm the message", () => {
   const replyArgv = (messageId) => ["im", "+messages-reply", "--message-id", messageId, "--reply-in-thread", "--text", "hi"];
   const failed = (code, message) => ({ status: 1, stdout: "",
     stderr: `${JSON.stringify({ ok: false, identity: "bot", error: { type: "api", code, message } })}\n` });
@@ -453,10 +451,6 @@ test("a reply outside the Inbox is refused, naming why, when Feishu cannot confi
     { name: "a recalled message", messageId: "om_recalled",
       history: { ok: true, identity: "bot", data: { messages: [{ message_id: "om_recalled", chat_id: "oc_room", deleted: true }] } },
       error: /回复未发送：om_recalled 已被撤回/, lookups: ["+messages-mget"] },
-    { name: "a chat the bot is not in", messageId: "om_foreign",
-      history: { ok: true, identity: "bot", data: { messages: [{ message_id: "om_foreign", chat_id: "oc_foreign_room" }] } },
-      native: (args) => args[1] === "+chat-members-list" ? failed(232011, "operator is not in the chat") : null,
-      error: /回复未发送：机器人不在 om_foreign 所在的群 oc_foreign_room 里/, lookups: ["+messages-mget", "+chat-members-list"] },
     { name: "a synthetic Larkin record", messageId: "rem_reminder_1_abc",
       error: /回复未发送：rem_reminder_1_abc 不是飞书消息 ID/, lookups: [] },
     { name: "a redelivery record", messageId: "redeliver_a1b2c3",
@@ -473,6 +467,24 @@ test("a reply outside the Inbox is refused, naming why, when Feishu cannot confi
       assert.deepEqual(trace.map((args) => args[1]), testCase.lookups, `${testCase.name}: only read lookups ran, no write`);
     } finally { fs.rmSync(f.root, { recursive: true, force: true }); }
   }
+});
+
+test("a reply outside the Inbox to a chat the bot is not in is refused by Feishu, and Feishu's error is passed back unchanged", () => {
+  const f = fixture({ ok: true, identity: "bot", data: { messages: [
+    { message_id: "om_foreign", chat_id: "oc_foreign_room", create_time: "1786957010773",
+      sender: { id: "ou_someone", id_type: "open_id", sender_type: "user" } },
+  ] } });
+  try {
+    const feishuError = `${JSON.stringify({ ok: false, identity: "bot",
+      error: { type: "api", code: 230002, message: "Bot/User can NOT be out of the chat." } })}\n`;
+    f.setWriteResult({ status: 1, signal: null, output: [], pid: 1, error: undefined, stdout: "", stderr: feishuError });
+    const result = f.run(["im", "+messages-reply", "--message-id", "om_foreign", "--reply-in-thread", "--text", "hi"]);
+    assert.equal(result.code, 1);
+    assert.equal(result.stderr, feishuError, "Feishu's refusal is the whole error output");
+    const trace = nativeTrace(f.calls).map((args) => args[1]);
+    assert.deepEqual(trace, ["+messages-mget", "+messages-reply"], "no membership pre-check; the reply goes to Feishu");
+    assert.equal(f.store.resolveInboxMessageTarget("om_foreign"), null, "a refused reply records no anchor");
+  } finally { fs.rmSync(f.root, { recursive: true, force: true }); }
 });
 
 test("a reply to an Inbox message binds from the Inbox without asking Feishu", () => {

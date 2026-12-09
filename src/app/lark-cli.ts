@@ -619,14 +619,14 @@ function nativeErrorCode(result: SpawnSyncReturns<string>): number | null {
 
 // Feishu answers these codes when the message ID itself is invalid or unknown.
 const FEISHU_MESSAGE_NOT_FOUND_CODES = new Set([99992354, 230001, 230011]);
-// Feishu answers these codes when the caller (the bot) is not a member of the chat.
-const FEISHU_NOT_IN_CHAT_CODES = new Set([232011, 230002]);
 
 /**
  * A reply may target a real group message that predates this Agent's Inbox or never
  * mentioned it. Same-chat +messages-send is already allowed, so the reply binds the
- * chat/thread Feishu reports for the message, read with the Runtime bot identity, and
- * proves the bot is a member of that chat. It never binds a guessed or synthetic target.
+ * chat/thread Feishu reports for the message, read with the Runtime bot identity. That
+ * binding keeps the freshness notice and the write anchor `im messages patch` needs.
+ * Whether the bot may post there is Feishu's decision at reply time: Larkin does not
+ * re-check membership, and Feishu's refusal is passed back unchanged.
  */
 function resolveReplyTargetFromFeishu(
   messageId: string,
@@ -645,7 +645,6 @@ function resolveReplyTargetFromFeishu(
   if (lookup.status !== 0) {
     const code = nativeErrorCode(lookup);
     if (code !== null && FEISHU_MESSAGE_NOT_FOUND_CODES.has(code)) refuse(`飞书说 ${messageId} 不存在（错误码 ${code}）；请核对消息 ID`);
-    if (code !== null && FEISHU_NOT_IN_CHAT_CODES.has(code)) refuse(`机器人不在 ${messageId} 所在的群里（错误码 ${code}）`);
     refuse(`无法向飞书确认 ${messageId}（+messages-mget 退出 ${lookup.status ?? "无状态"}）：${(lookup.stderr || lookup.stdout || "无详情").trim().split("\n")[0]}`);
   }
   let value: unknown;
@@ -662,18 +661,6 @@ function resolveReplyTargetFromFeishu(
   if (message!.deleted === true) refuse(`${messageId} 已被撤回`);
   const chatId = message!.chat_id;
   if (typeof chatId !== "string" || !chatId) refuse(`飞书没有返回 ${messageId} 所在的群`);
-  const membership = callNative([
-    "im", "+chat-members-list", "--chat-id", chatId!, "--member-types", "bot", "--json", "--as", "bot",
-  ], env, io, dependencies);
-  if (membership.error || membership.status !== 0) {
-    const code = membership.error ? null : nativeErrorCode(membership);
-    if (code !== null && FEISHU_NOT_IN_CHAT_CODES.has(code)) refuse(`机器人不在 ${messageId} 所在的群 ${chatId} 里（错误码 ${code}）`);
-    refuse(`无法确认机器人在群 ${chatId} 里：${membership.error?.message ?? (membership.stderr || membership.stdout || "无详情").trim().split("\n")[0]}`);
-  }
-  try {
-    const listed = JSON.parse(membership.stdout || "") as { ok?: unknown; identity?: unknown } | null;
-    if (!listed || listed.ok !== true || listed.identity !== "bot") throw new Error("unsuccessful");
-  } catch { refuse(`无法确认机器人在群 ${chatId} 里：+chat-members-list 没有以机器人身份成功返回`); }
   const threadId = message!.thread_id;
   return typeof threadId === "string" && threadId
     ? feishuImTarget(`thread:${chatId}:${threadId}`)

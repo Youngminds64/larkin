@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.5.50
+
+A reply to a message outside the Inbox no longer asks Feishu whether the bot is in the chat before sending. 0.5.49 ran `im +chat-members-list --member-types bot` first. Feishu already enforces chat membership when the reply is posted, so Larkin no longer checks it again: the reply goes out, and when the bot is not in the chat, Feishu's refusal is passed back unchanged.
+
+The bot's `im +messages-mget` lookup stays. It gives the chat and thread the reply is bound to, which keep the after-write freshness notice and the write anchor that lets a later `im messages patch` update the reply's card. A message the lookup cannot see, whether missing or in a chat the bot is not in, a recalled message, and a non-`om_` ID such as `rem_` or `redeliver_` are still refused before sending.
+
 ## 0.5.49
 
 An Agent can now reply to a real message in a group it is in even when that message is not in its Inbox, for example a message sent before the Agent joined Larkin or one that never mentioned it. Before, `larkin im +messages-reply --message-id om_… --reply-in-thread` failed with 「回复未发送：本 Agent 的 Inbox 记录里没有 om_…」, although `+messages-send --chat-id` to the same group was allowed.
