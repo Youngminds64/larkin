@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.5.50
+
+Replies and card updates to a message Larkin has no record of now go to Feishu, which decides whether they are allowed. Feishu already refuses a reply when the bot is not in the chat or the message does not exist, and a card update when the card is not one this bot may change. Larkin no longer repeats those checks, and passes Feishu's error back unchanged.
+
+- **`im +messages-reply`.** When `--message-id` is not in the Agent's Inbox or write anchors, the reply is sent as is. 0.5.49 first looked the message up with `im +messages-mget` and checked membership with `im +chat-members-list`, and both calls are gone. The reply keeps a provider idempotency key, derived from the message ID and the command, so a retry is deduplicated.
+- **`im messages patch` / `update`.** A card no longer has to be in the Inbox or among the Agent's write anchors. Before, patching a card the Agent had not received or sent through this Larkin failed with 「本 Agent 的 Inbox 记录里没有 om_…」, although the card's `message_id` came back to the Agent when it was sent.
+
+Larkin still refuses an ID that is not a Feishu `om_` message ID, such as a `rem_`, `redeliver_` or `interaction_` record, before anything is sent.
+
+A write to a message Larkin does have a record of is unchanged: its chat or thread still drives the after-write freshness notice and the reminder delivery audit. A write without a known target skips both, because there is no chat or thread to compare against. Larkin still records the target of a message it sends and of a pressed card. These records are no longer a permission. They keep the freshness notice for later updates of that card and let a reminder anchor on that message.
+
 ## 0.5.49
 
 An Agent can now reply to a real message in a group it is in even when that message is not in its Inbox, for example a message sent before the Agent joined Larkin or one that never mentioned it. Before, `larkin im +messages-reply --message-id om_… --reply-in-thread` failed with 「回复未发送：本 Agent 的 Inbox 记录里没有 om_…」, although `+messages-send --chat-id` to the same group was allowed.
