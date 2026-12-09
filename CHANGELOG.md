@@ -2,9 +2,14 @@
 
 ## 0.5.50
 
-A reply to a message outside the Inbox no longer asks Feishu whether the bot is in the chat before sending. 0.5.49 ran `im +chat-members-list --member-types bot` first. Feishu already enforces chat membership when the reply is posted, so Larkin no longer checks it again: the reply goes out, and when the bot is not in the chat, Feishu's refusal is passed back unchanged.
+Replies and card updates to a message Larkin has no record of now go to Feishu, which decides whether they are allowed. Feishu already refuses a reply when the bot is not in the chat or the message does not exist, and a card update when the card is not one this bot may change. Larkin no longer repeats those checks, and passes Feishu's error back unchanged.
 
-The bot's `im +messages-mget` lookup stays. It gives the chat and thread the reply is bound to, which keep the after-write freshness notice and the write anchor that lets a later `im messages patch` update the reply's card. A message the lookup cannot see, whether missing or in a chat the bot is not in, a recalled message, and a non-`om_` ID such as `rem_` or `redeliver_` are still refused before sending.
+- **`im +messages-reply`.** When `--message-id` is not in the Agent's Inbox or write anchors, the reply is sent as is. 0.5.49 first looked the message up with `im +messages-mget` and checked membership with `im +chat-members-list`, and both calls are gone. The reply keeps a provider idempotency key, derived from the message ID and the command, so a retry is deduplicated.
+- **`im messages patch` / `update`.** A card no longer has to be in the Inbox or among the Agent's write anchors. Before, patching a card the Agent had not received or sent through this Larkin failed with 「本 Agent 的 Inbox 记录里没有 om_…」, although the card's `message_id` came back to the Agent when it was sent.
+
+Larkin still refuses an ID that is not a Feishu `om_` message ID, such as a `rem_`, `redeliver_` or `interaction_` record, before anything is sent.
+
+A write to a message Larkin does have a record of is unchanged: its chat or thread still drives the after-write freshness notice and the reminder delivery audit. A write without a known target skips both, because there is no chat or thread to compare against. Larkin still records the target of a message it sends and of a pressed card. These records are no longer a permission. They keep the freshness notice for later updates of that card and let a reminder anchor on that message.
 
 ## 0.5.49
 
