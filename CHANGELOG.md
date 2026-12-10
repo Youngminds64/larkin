@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.5.51
+
+Inbound Feishu messages in the same chat are no longer merged across senders or threads.
+
+- **Disable SDK batch merging via `safety`.** `createLarkChannel` in `HostShell` previously passed a top-level `batch: { text: { delayMs: 0 } }` option, which `@larksuite/channel` silently ignored because batching is configured under `safety.batch`. As a result the SDK fell back to its 600ms per-`chatId` debounce window, concatenating messages from different senders or mixing topic-thread messages with main-chat messages into a single envelope and overwriting earlier metadata. Both startup and hot-attach/candidate channel creation now build options through a typed `buildLarkChannelOptions` helper with `safety: { batch: { text: { delayMs: 0 }, media: { delayMs: 0 } }, chatQueue: { mergeWhileBusy: false } }`.
+- **Compile-time option check.** `ChannelPackage.createLarkChannel` now takes `@larksuite/channel`'s `LarkChannelOptions` instead of `Record<string, unknown>`, so TypeScript rejects unknown or misplaced SDK options.
+
 ## 0.5.50
 
 Replies and card updates to a message Larkin has no record of now go to Feishu, which decides whether they are allowed. Feishu already refuses a reply when the bot is not in the chat or the message does not exist, and a card update when the card is not one this bot may change. Larkin no longer repeats those checks, and passes Feishu's error back unchanged.
