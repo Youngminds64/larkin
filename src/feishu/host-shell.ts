@@ -127,6 +127,60 @@ interface LarkChannel {
   };
 }
 interface ChannelPackage { createLarkChannel(options: LarkChannelOptions): LarkChannel }
+type LarkChannelCache = NonNullable<LarkChannelOptions["cache"]>;
+
+const ISOLATED_CHANNEL_CACHE_MAX_ENTRIES_PER_NAMESPACE = 10_000;
+
+/**
+ * Per-channel in-memory Cache implementation matching `@larksuite/channel`'s `LarkChannelOptions.cache`.
+ * Prevents same-process bots from falling back to `@larksuiteoapi/node-sdk`'s process-wide singleton
+ * `internalCache`, where `SeenCache` writes `channel:seen/<messageId>` without an appId/agentId prefix.
+ */
+export function createIsolatedChannelCache(
+  maxEntriesPerNamespace = ISOLATED_CHANNEL_CACHE_MAX_ENTRIES_PER_NAMESPACE,
+): LarkChannelCache {
+  const namespaces = new Map<string, Map<string | Symbol, { value: unknown; expireAt?: number }>>();
+  const isExpired = (expireAt: number | undefined, now: number): boolean =>
+    typeof expireAt === "number" && expireAt > 0 && expireAt <= now;
+
+  return {
+    async get(key, options) {
+      const ns = options?.namespace ?? "";
+      const bucket = namespaces.get(ns);
+      if (!bucket) return undefined;
+      const entry = bucket.get(key);
+      if (!entry) return undefined;
+      if (isExpired(entry.expireAt, Date.now())) {
+        bucket.delete(key);
+        if (bucket.size === 0) namespaces.delete(ns);
+        return undefined;
+      }
+      return entry.value;
+    },
+    async set(key, value, expire, options) {
+      const ns = options?.namespace ?? "";
+      let bucket = namespaces.get(ns);
+      if (!bucket) {
+        bucket = new Map();
+        namespaces.set(ns, bucket);
+      }
+      bucket.delete(key);
+      bucket.set(key, { value, expireAt: expire });
+      if (bucket.size > maxEntriesPerNamespace) {
+        const now = Date.now();
+        for (const [candidateKey, candidate] of bucket) {
+          if (isExpired(candidate.expireAt, now)) bucket.delete(candidateKey);
+        }
+        while (bucket.size > maxEntriesPerNamespace) {
+          const oldest = bucket.keys().next().value;
+          if (oldest === undefined) break;
+          bucket.delete(oldest);
+        }
+      }
+      return true;
+    },
+  };
+}
 
 export function buildLarkChannelOptions(
   agent: Pick<ConfiguredAgent, "feishuAppId" | "feishuAppSecret" | "feishuDomain">,
@@ -137,6 +191,9 @@ export function buildLarkChannelOptions(
     appSecret: agent.feishuAppSecret ?? "",
     domain: requireOpenDomain(agent.feishuDomain),
     source: "larkin",
+    // 每只 Agent 的飞书 channel 必须使用独立 cache 实例，避免回退到 node-sdk 的全局单例
+    // internalCache 导致同进程多只 bot 共用 `channel:seen` 去重命名空间而静默丢群消息。
+    cache: createIsolatedChannelCache(),
     policy: { dmMode: "open", requireMention: false, respondToMentionAll: true },
     // issue #88：关闭 SDK 的防抖批量合并（默认 600ms，按 chatId 合并），逐条投递，
     // 保证 messageId/threadId/发送者与内容、提及永远同源（见 #66）。
