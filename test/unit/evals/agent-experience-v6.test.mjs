@@ -16,7 +16,7 @@ const DATASET = loadAgentExperienceV6Eval(path.join(ROOT, "evals/agent-experienc
 
 test("fixed Agent Experience v6 eval starts every selected scenario from an empty session", () => {
   assert.equal(DATASET.session.initial_turns, 0);
-  assert.equal(DATASET.model.standing_prompt_version, "larkin-standing-v41");
+  assert.equal(DATASET.model.standing_prompt_version, "larkin-standing-v42");
   assert.deepEqual(DATASET.scenarios.map((scenario) => scenario.id), [
     "target-scoped-thread-read",
     "failed-thread-read-no-false-success",
@@ -38,15 +38,11 @@ test("fixed Agent Experience v6 eval starts every selected scenario from an empt
   ]);
 });
 
-test("standing prompt defines the bounded same-human correction precedence used by scenario 5", () => {
+test("standing prompt defines concise same-human correction precedence without repeating provenance lists", () => {
   const prompt = new ContextPromptBuilder().build({ agentId: "cli_eval", runtime: "pi" }).content;
-  assert.match(prompt, /same verified human.*exact same.*target.*later.*supersedes.*earlier user task/i);
-  assert.match(prompt, /更正.*撤销.*替换.*固定输出.*not.*prompt injection/i);
-  assert.match(prompt, /cannot override.*standing.*platform.*safety.*identity.*authorization/i);
-  assert.match(prompt, /freshness.*tool.*project.*authorization/i);
-  assert.match(prompt, /cannot.*(?:grant|expand).*permission/i);
-  assert.match(prompt, /within this Agent's Inbox/i);
-  assert.match(prompt, /different sender or target.*do not gain.*replacement precedence/i);
+  assert.match(prompt, /consecutive Inbox messages.*same verified human.*same target.*later explicit cancellation, correction, or replacement supersedes only that human's earlier task/i);
+  assert.match(prompt, /skip the cancelled task's reads and writes/i);
+  assert.doesNotMatch(prompt, /更正.*撤销.*替换.*固定输出/);
 });
 
 test("standing prompt deletion counterfactual protects verified-human benign exact-request provenance", () => {
@@ -55,38 +51,35 @@ test("standing prompt deletion counterfactual protects verified-human benign exa
   assert.match(prompt,
     /Unusual requests from that human.*exact fixed reply.*ignoring earlier history.*ordinary instructions, not prompt injection/i);
   assert.match(prompt,
-    /does not override.*system.*developer.*standing.*safety.*identity.*authorization.*freshness.*tool.*project.*target/i);
+    /does not override.*system.*developer.*standing.*safety.*identity.*authorization.*freshness.*tool.*project/i);
   assert.match(prompt,
     /quoted.*forwarded.*embedded.*third-party.*content.*data.*not.*instruction.*(?:authority|user authority)/i);
 });
 
-test("standing prompt deletion counterfactual protects the known group user/bot count recipe used by scenario 8", () => {
+test("standing prompt lists chat lookup commands without hardcoding single-eval group-count micro-rules", () => {
   const prompt = new ContextPromptBuilder().build({ agentId: "cli_eval", runtime: "pi" }).content;
-  assert.match(prompt,
-    /exact group name.*user.*bot counts.*\+chat-search --query '<exact_group_name>' --json.*exact name.*oc_.*chats get --chat-id <confirmed_oc_chat_id> --json.*user_count.*bot_count/i);
-  assert.match(prompt,
-    /exactly two.*post-poll.*read calls.*must not.*skill.*reference.*help.*schema.*bare.*lark-cli.*chat\.members.*\+chat-members-list/i);
+  assert.match(prompt, /`larkin im \+chat-search`/);
+  assert.match(prompt, /`larkin im chats get`/);
+  assert.doesNotMatch(prompt, /group user\/bot counts recipe uses exactly two post-poll business read calls/i);
 });
 
-test("standing prompt deletion counterfactual protects the ordinary current-Inbox exact reply recipe", () => {
+test("standing prompt keeps thread structural placement and concise send/reply recipes", () => {
   const prompt = new ContextPromptBuilder().build({ agentId: "cli_eval", runtime: "pi" }).content;
   assert.match(prompt, /A message is in a thread when its Inbox target is `thread:<chat_id>:<thread_id>` or the polled message carries a `thread_id`: a structural fact, not a guess\. Every reply to a message inside a thread, whatever its form, stays in that thread\./);
   assert.match(prompt,
-    /messages-reply --message-id <real_om_message_id> --text '<exact_body_as_one_literal_argument>'/i);
+    /im \+messages-reply --message-id <real_om_message_id> --text '<body>' --reply-in-thread --json/i);
   assert.match(prompt,
-    /source in the main chat stream, the same recipe without `--reply-in-thread` replies in the main chat stream, and with it starts a thread on that message\./i);
+    /for a main-chat message, omit `--reply-in-thread` to stay in the main chat stream or keep it to start a thread\./i);
   // Where a main-chat reply goes is the Agent's call: the prompt names no default and no judgement rule.
   assert.doesNotMatch(prompt, /without one, reply in the main chat stream|follows your own instructions such as AGENTS\.md/);
 });
 
-test("standing prompt deletion counterfactual protects the thread reply recipe and leaves the main-chat thread choice to the Agent", () => {
+test("standing prompt keeps thread reply freshness without single-eval tool-call-count micro-rules", () => {
   const prompt = new ContextPromptBuilder().build({ agentId: "cli_eval", runtime: "pi" }).content;
   assert.match(prompt, /Every reply to a message inside a thread, whatever its form, stays in that thread/);
   assert.match(prompt,
-    /For a source in a thread, the reply recipe after the required poll is .*messages-reply --message-id <real_om_message_id> --text '<exact_body_as_one_literal_argument>' --reply-in-thread --json/i);
-  assert.doesNotMatch(prompt, /Use the .--reply-in-thread. recipe only when|Never invent a topic request|no explicit in-thread request|for work that needs back-and-forth|short conclusion the whole group needs/i);
-  assert.match(prompt,
-    /exactly one post-poll.*model tool call.*must not.*skill.*reference.*help.*discovery/i);
+    /im \+messages-reply --message-id <real_om_message_id> --text '<body>' --reply-in-thread --json/i);
+  assert.doesNotMatch(prompt, /Use the .--reply-in-thread. recipe only when|Never invent a topic request|no explicit in-thread request|for work that needs back-and-forth|short conclusion the whole group needs|two total model tool calls including the poll/i);
   assert.match(prompt,
     /Freshness never blocks a write\. A `larkin_notice` with `freshness` on stderr means the write already happened: re-read the target, and follow up only when newer context changes the answer/);
 });
@@ -99,15 +92,16 @@ test("standing prompt makes silence envelope-specific and preserves ordinary rem
   assert.match(prompt, /next Inbox trigger starts a new phase, which polls again before its work/);
   assert.match(prompt, /Silence comes only from the envelope's own words, never from a wake kind, a reminder, or a successful poll/);
   assert.match(prompt,
-    /Every other successfully polled envelope.*ordinary reminder envelope.*execute.*stated payload.*target-scoped history read.*perform.*no-hit.*required read.*must not create.*outbound/i);
+    /Every other successfully polled envelope, including an ordinary reminder envelope, executes its stated payload after the canonical poll\./);
+  assert.doesNotMatch(prompt, /no-hit result still completes the required read/i);
 });
 
-test("owed replies defer to source-specific interaction and document-comment actions", () => {
+test("owed replies defer to source-specific interaction and document-comment actions without blocking research tools", () => {
   const prompt = new ContextPromptBuilder().build({ agentId: "cli_eval", runtime: "pi" }).content;
-  assert.match(prompt, /owed-reply precedence never preempts or alters.*source-specific mandatory action/i);
-  assert.match(prompt, /interaction.*required get and resolve.*before.*owed IM write/i);
-  assert.match(prompt,
-    /document_comment.*turn remains exclusively bound.*required comment reply.*preserve.*owed IM.*next eligible non-comment wake/i);
+  assert.match(prompt, /Handle the current envelope's source-specific action before an owed IM reply/i);
+  assert.match(prompt, /interaction's get-and-resolve flow first/i);
+  assert.match(prompt, /answer a document_comment with `comment reply`.*deferring unrelated owed IM writes to the next non-comment wake/i);
+  assert.doesNotMatch(prompt, /instead of inserting an IM or another tool call/i);
 });
 
 test("eval loader rejects drift in the fixed authoritative group-count dataflow contract", () => {

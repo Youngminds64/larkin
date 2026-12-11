@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.5.53
+
+The standing prompt is substantially trimmed per `writing-for-agents` and `skill-creator` to remove unnecessary Inbox-target restrictions, self-contradicting white-lists, and eval-overfit micro-management while preserving every core safety and protocol boundary.
+
+- **History reads, cross-chat work & confirmations (common block).** Replaces `"Read history only for the exact Inbox target: a thread target reads that thread, never the whole chat."` with a plain factual rule (`im +threads-messages-list` for threads, `im +chat-messages-list` for chats, for any thread or chat this Bot can access; fail visibly on error). Clarifies that polled Inbox requests and the IM reads/sends/replies they ask for run directly without pausing for `lark-im` confirmation, narrows irreversible-action pre-announcement to destructive actions (recall/deletion) instead of blanket `chat/document administration`, widens confirmed `chat_id` sources to include the request itself, and drops the misleading `"or target"` item from the provenance rule.
+- **Card mode mentions (`card`).** Aligns `im +messages-send` guidance with `Mentions` so sending a real `<at>` mention covers both people and Agents, not only Agents.
+- **Slimmed common & CLI rules (`common` + `cli`).** Simplifies `document_comment` owed-reply deferral (no longer blocking normal research tool calls), trims the duplicate same-human correction paragraph to one concise sentence, removes the single-eval `no-hit` reminder constraint, replaces the three resident `docs +create/+fetch/+update` flag paragraphs with a pointer to `larkin docs <command> --help` / `lark-doc` skill, distills the retry/fallback/phase-timing rules into two natural long-task progress principles, and removes the 16-line single-eval `--jq` composite and group-count micro-management block in `cli`.
+
+Standing prompt `larkin-standing-v42`, card mode `larkin-standing-v49-card`.
+
 ## 0.5.52
 
 Multiple Feishu bots running in the same Larkin process no longer drop each other's group messages through a shared SDK dedup cache.

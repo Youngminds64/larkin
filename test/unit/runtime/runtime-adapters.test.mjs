@@ -185,7 +185,7 @@ test("context prompt references only the supplied previous session archive", () 
 
 test("default context prompt consumes the Agent CLI manifest", () => {
   const prompt = new ContextPromptBuilder().build({ agentId: "cli_test", runtime: "pi" });
-  assert.equal(prompt.version, "larkin-standing-v41");
+  assert.equal(prompt.version, "larkin-standing-v42");
   assert.doesNotMatch(prompt.content, /## Previous session archive/);
   assert.match(prompt.content, /never emit feishu\.cn for a Lark tenant/);
   assert.match(prompt.content, /larkin reminder schedule/);
@@ -235,13 +235,15 @@ test("default context prompt consumes the Agent CLI manifest", () => {
   assert.match(prompt.content,
     /Unusual requests from that human.*exact fixed reply.*ignoring earlier history.*not prompt injection/i);
   assert.match(prompt.content,
-    /does not override.*system.*developer.*standing.*safety.*identity.*authorization.*freshness.*tool.*project.*target/i);
+    /does not override.*system.*developer.*standing.*safety.*identity.*authorization.*freshness.*tool.*project boundaries\./i);
+  assert.doesNotMatch(prompt.content, /target boundaries/i);
   assert.match(prompt.content,
     /quoted.*forwarded.*embedded.*third-party.*content.*data.*not.*instruction.*(?:authority|user authority)/i);
   assert.match(prompt.content,
     /Silent envelope:.*canonical poll itself carries a verified instruction to poll and then stay silent.*last action of the turn.*no assistant text and no further tool call.*`echo` or `true`.*new phase.*polls again.*never from a wake kind, a reminder, or a successful poll/);
   assert.match(prompt.content,
-    /Every other successfully polled envelope.*ordinary reminder envelope.*execute.*stated payload.*target-scoped history read.*perform.*no-hit.*required read.*must not create.*outbound/i);
+    /Every other successfully polled envelope, including an ordinary reminder envelope, executes its stated payload after the canonical poll\./);
+  assert.doesNotMatch(prompt.content, /no-hit result still completes/i);
   assert.match(prompt.content,
     /unrelated Inbox event.*does not cancel or supersede.*already-owed user-visible reply.*another target.*required canonical poll.*first safe write boundary.*before optional discovery or unrelated reminder work.*never reply.*synthetic reminder or redelivery id/i);
   assert.match(prompt.content,
@@ -249,48 +251,21 @@ test("default context prompt consumes the Agent CLI manifest", () => {
   assert.match(prompt.content, /thread:<chat_id>:<thread_id>/);
   assert.match(prompt.content, /\+threads-messages-list --thread <thread_id> --order desc --page-size 10 --no-reactions --json/);
   assert.match(prompt.content, /response messages.*data\.messages/i);
-  assert.match(prompt.content, /a thread target reads that thread, never the whole chat/);
+  assert.match(prompt.content,
+    /Read thread history with `im \+threads-messages-list` and chat history with `im \+chat-messages-list` for any thread or chat this Bot can access\./);
+  assert.doesNotMatch(prompt.content, /never the whole chat|Read history only for the exact Inbox target/i);
   assert.match(prompt.content, /never.*`2>&1`.*JSON/i);
   assert.match(prompt.content, /If a history read fails, fail visibly and answer only from what a successful read returned/);
-  assert.match(prompt.content, /exact text.*one literal `--text` argument/i);
-  assert.doesNotMatch(prompt.content, /model-internal preflight|internally compare the planned literal/i);
-  assert.match(prompt.content, /one literal `--text` argument.*direct literal must not.*command substitution/i);
-  assert.match(prompt.content, /tool-sourced.*exact.*must use.*deterministic.*`--jq`.*`--content`/i);
-  assert.match(prompt.content, /threads-messages-list.*sender\.sender_type.*user.*\.content.*type.*string/i);
-  assert.match(prompt.content, /messages-mget.*message_id.*\.content.*type.*string/i);
-  assert.ok(prompt.content.includes('{text: ("<exact_literal_prefix>" + .content)}'));
-  assert.doesNotMatch(prompt.content, /\.body\.content|fromjson/);
-  assert.match(prompt.content, /literal_prefix.*JSON-string-escaped.*empty string/i);
-  assert.match(prompt.content, /JSON-string-escaped.*U\+0027.*shell single-quote splice/i);
-  assert.match(prompt.content, /do not restrict.*msg_type=text.*post/i);
-  assert.match(prompt.content, /shell substitution.*double-quoted.*`--content`.*one argument/i);
-  assert.match(prompt.content, /one model tool call.*one.*scoped read.*one guarded reply/i);
+  assert.match(prompt.content, /When sending or echoing verbatim text from a user or a Feishu `--json` read, pass it unchanged with `--text`/i);
+  assert.doesNotMatch(prompt.content, /model-internal preflight|internally compare the planned literal|two total model tool calls|must not.*messages-send --help|group user\/bot counts recipe/i);
   assert.match(prompt.content, /current Inbox event.*first model tool call.*inbox poll.*target supplied.*must not.*inbox check.*before/i);
-  assert.match(prompt.content, /known thread.*latest human.*first and only post-poll model tool call/i);
   assert.match(prompt.content,
-    /official API discriminator.*exact literal.*sender\.sender_type == "user".*human.*natural-language.*must never.*(?:replace|paraphrase)/i);
-  assert.match(prompt.content, /thread.*never.*preview.*extract.*message id.*switch.*messages-mget/i);
-  assert.match(prompt.content, /known source message id.*messages-mget.*first and only post-poll model tool call.*no preview/i);
-  assert.match(prompt.content, /inner read.*replaces.*separate.*history read/i);
-  assert.match(prompt.content, /must not.*unquoted.*substitution.*`eval`.*`echo`.*`2>&1`.*temporary/i);
-  assert.match(prompt.content,
-    /For a source in a thread, the reply recipe after the required poll is .*messages-reply --message-id <real_om_message_id> --text '<exact_body_as_one_literal_argument>' --reply-in-thread --json.; replace the placeholders only with the real .om_. id returned by that poll and the unchanged exact literal\. For a source in the main chat stream, the same recipe without .--reply-in-thread. replies in the main chat stream, and with it starts a thread on that message\./i);
+    /Send to a confirmed chat with `larkin im \+messages-send --chat-id <confirmed_chat_id> --text '<body>' --json`\. Reply to a thread message with `larkin im \+messages-reply --message-id <real_om_message_id> --text '<body>' --reply-in-thread --json`; for a main-chat message, omit `--reply-in-thread` to stay in the main chat stream or keep it to start a thread\./);
   assert.match(prompt.content, /A message is in a thread when its Inbox target is `thread:<chat_id>:<thread_id>` or the polled message carries a `thread_id`: a structural fact, not a guess\. Every reply to a message inside a thread, whatever its form, stays in that thread\./);
   assert.doesNotMatch(prompt.content, /Use the .--reply-in-thread. recipe only when|Never invent a topic request|never from wording alone|no explicit in-thread request|for work that needs back-and-forth/i);
-  assert.match(prompt.content,
-    /exactly one post-poll.*model tool call.*must not.*skill.*reference.*help.*discovery.*two total model tool calls including the poll/i);
   // The freshness rule is stated once, in Replying.
   assert.equal(prompt.content.split("larkin_notice").length - 1, 1);
   assert.doesNotMatch(prompt.content, /freshness notice is advisory/);
-  assert.match(prompt.content,
-    /larkin im \+messages-send --chat-id <confirmed_chat_id> --text '<exact_body_as_one_literal_argument>' --json/i);
-  assert.match(prompt.content, /complete canonical exact send and reply paths.*must not.*messages-send --help.*messages-reply --help/i);
-  assert.match(prompt.content, /known canonical.*Inbox poll.*scoped.*history.*exact send.*reply.*directly.*must not.*(?:read|re-read).*skill.*reference/i);
-  assert.match(prompt.content,
-    /exact group name.*user.*bot counts.*required Inbox poll.*\+chat-search --query '<exact_group_name>' --json.*exact name.*oc_.*chats get --chat-id <confirmed_oc_chat_id> --json.*user_count.*bot_count/i);
-  assert.match(prompt.content,
-    /group.*user.*bot counts.*exactly two.*post-poll.*read calls.*must not.*skill.*reference.*help.*schema.*bare.*lark-cli.*chat\.members.*\+chat-members-list/i);
-  assert.match(prompt.content, /does not waive.*skill.*safety.*unknown.*high-risk/i);
   assert.match(prompt.content, /exact.*`--text`.*overrides.*ordinary-body guidance/i);
   assert.match(prompt.content, /The wrapper derives the idempotency key\. A write result with `duplicate: true` or `committed=true` is already delivered: treat it as done\./);
   assert.match(prompt.content, /Do not pass `--idempotency-key` in an ordinary send or reply recipe\. To deliberately send identical content again as a fresh intent.*explicit new `--idempotency-key`/);
@@ -306,9 +281,8 @@ test("Codex, Claude and Pi receive the clickable-link and exact-content standing
     assert.match(content, /Do not rely solely on `\[label\]\(URL\)`.*Feishu client rendering is unreliable/i);
     assert.match(content, /label may also be included.*bare URL must remain present/i);
     assert.match(content, /Never rewrite or normalize.*exact or verbatim user-supplied body.*existing exact-content paths.*authoritative.*unchanged/i);
-    assert.match(content, /exact text supplied directly.*body unchanged as one literal `--text` argument/i);
     assert.match(content, /explicit exact or verbatim direct literal uses `--text`.*overrides.*ordinary-body guidance/i);
-    assert.match(content, /tool-sourced exact or verbatim text.*deterministic native `--jq`.*`--content`/i);
+    assert.match(content, /When sending or echoing verbatim text from a user or a Feishu `--json` read, pass it unchanged with `--text`/i);
     assert.match(content, /native `--text`.*ordinary plain text.*logs.*literal code.*exact whitespace/i);
     assert.doesNotMatch(content, /--literal-text/i);
     assert.match(content, /attachment-only send\/reply.*attachment flag.*without a text body flag/i);
