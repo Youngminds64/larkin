@@ -83,9 +83,9 @@ test("an Agent's own reply mode overrides the global one and survives a global c
 test("a per-session reply mode overrides the prompt builder default", () => {
   const builder = new ContextPromptBuilder({ replyMode: "card" });
   const input = { agentId: APP, runtime: "codex" };
-  assert.equal(builder.build(input).version, "larkin-standing-v48-card");
-  assert.equal(builder.build({ ...input, replyMode: "cli" }).version, "larkin-standing-v41");
-  assert.equal(new ContextPromptBuilder().build({ ...input, replyMode: "card" }).version, "larkin-standing-v48-card");
+  assert.equal(builder.build(input).version, "larkin-standing-v49-card");
+  assert.equal(builder.build({ ...input, replyMode: "cli" }).version, "larkin-standing-v42");
+  assert.equal(new ContextPromptBuilder().build({ ...input, replyMode: "card" }).version, "larkin-standing-v49-card");
 });
 
 test("both modes say once that the command maps are the common subset and point to --help", () => {
@@ -94,8 +94,9 @@ test("both modes say once that the command maps are the common subset and point 
     const prompt = new ContextPromptBuilder({ replyMode }).build(input).content;
     assert.match(prompt, /`larkin` passes every official lark-cli command through; the maps below list the common ones, not the full set\. When unsure whether a command or flag exists, run `larkin <service> --help` and use what it lists\./, replyMode);
     assert.equal(prompt.match(/passes every official lark-cli command through/g)?.length, 1, replyMode);
-    assert.match(prompt, /Create, read, or update a Feishu cloud document with these/, replyMode);
-    assert.match(prompt, /missing document URL or token is fail-closed: stop and report the missing locator instead of guessing a token\./, replyMode);
+    assert.match(prompt, /Create, read, or update a Feishu cloud document with the shortcuts below/, replyMode);
+    assert.match(prompt, /Check `larkin docs <command> --help` or the `lark-doc` skill for flags, and stop and report a missing document URL or token instead of guessing one\./, replyMode);
+    assert.doesNotMatch(prompt, /--doc-format markdown|--scope outline\|range\|keyword\|section|--command str_replace/, replyMode);
     assert.doesNotMatch(prompt, /Use only the Larkin commands listed here|Do not invent Larkin commands that are absent from this list|absent from this map|only through these|The commands above/, replyMode);
   }
 });
@@ -104,11 +105,11 @@ test("card prompt drops Feishu reply recipes but keeps the safety boundaries", (
   const input = { agentId: APP, runtime: "codex" };
   const card = new ContextPromptBuilder({ replyMode: "card" }).build(input).content;
   const cli = new ContextPromptBuilder({ replyMode: "cli" }).build(input).content;
-  for (const recipe of ["--page-size 10", "im +chat-search --query", "$'First line", "--text '<exact_body"]) {
+  for (const recipe of ["--page-size 10", "$'First line", "--text '<body>'"]) {
     assert.ok(!card.includes(recipe), `card prompt still carries recipe: ${recipe}`);
     assert.ok(cli.includes(recipe), `cli prompt lost recipe: ${recipe}`);
   }
-  for (const boundary of ["no bare `lark-cli`", "beginning with `om_`", "`rem_`, `redeliver_`", "never the whole chat",
+  for (const boundary of ["no bare `lark-cli`", "beginning with `om_`", "`rem_`, `redeliver_`", "If a history read fails, fail visibly",
     "`duplicate: true`", "Freshness never blocks a write", "stays in that thread", "im messages delete --message-id"]) {
     assert.ok(card.includes(boundary), `card prompt lost boundary: ${boundary}`);
   }
@@ -120,8 +121,10 @@ test("card prompt states once how to answer a group message that does not @ the 
   for (const fact of ['`mentions_you: false`', "reaches no one", "If you decide to answer", "`im +messages-reply`", "end the turn silently"]) {
     assert.ok(rule.includes(fact), `command-reply rule lost: ${fact}`);
   }
-  // The official lark-im skill asks to confirm every reply with the user; an Inbox message needs no such step.
-  assert.ok(card.includes("Reply to a polled Inbox message directly."), "card prompt lost the reply authorization");
+  // The official lark-im skill asks to confirm replies with the user; polled Inbox requests and their requested IM actions run directly.
+  assert.ok(card.includes("Reply to a polled Inbox message directly, and carry out any IM read, send, or reply it explicitly requests"), "card prompt lost direct Inbox execution");
+  assert.ok(!card.includes("applies only to messages that did not come through your Inbox"), "card prompt still carries cross-chat confirmation trap");
+  assert.ok(card.includes("sending a real `<at>` mention (to a person or another Agent)"), "card prompt must allow command @mentions for people and Agents");
   assert.ok(card.includes("a thread (Feishu 话题)"), "card prompt lost the thread definition");
   assert.ok(card.includes("is the main chat stream (the `chat:` target)"), "card prompt lost the main chat stream definition");
   assert.ok(!card.includes("回复方式"), "card prompt still points at the removed per-message note");
@@ -174,8 +177,8 @@ test("both modes state the shared rules once, in the card wording", () => {
     once("Follow an explicit user-ordered sequence exactly");
     once("Freshness never blocks a write");
     once("The wrapper derives the idempotency key.");
-    once("Read history only for the exact Inbox target");
-    once("Before an irreversible action");
+    once("Read thread history with `im +threads-messages-list` and chat history with `im +chat-messages-list`");
+    once("Before a destructive irreversible action");
     once("im messages delete --message-id <bot-owned_om_id>");
     once("Mentions: to @mention a person or an Agent");
     for (const retired of ["这是独立用例", "There is no cooldown or frequency gate.", "--msg-type post", "Use only the Larkin-owned",
@@ -212,4 +215,24 @@ test("a card interaction is answered by the card patch in both modes; a cli text
   assert.ok(cli.includes(loop) && cli.includes(patch), "cli Delivery states the loop rule once");
   assert.equal(cli.split("final_answer alone is not delivery").length, 2, "the delivery rule is stated in one place");
   assert.ok(!card.includes(loop), "card mode streams its own reply and keeps the loop rule out");
+});
+
+test("both modes state factual history-read commands without restricting reads to the current Inbox target", () => {
+  const input = { agentId: APP, runtime: "codex" };
+  for (const replyMode of ["cli", "card"]) {
+    const prompt = new ContextPromptBuilder({ replyMode }).build(input).content;
+    assert.doesNotMatch(prompt, /Read history only for the exact Inbox target|never the whole chat|target boundaries|never cross targets|chat\/document administration|no-hit result still completes|instead of inserting an IM or another tool call|two total model tool calls/, replyMode);
+    assert.match(prompt,
+      /Read thread history with `im \+threads-messages-list` and chat history with `im \+chat-messages-list` for any thread or chat this Bot can access\. If a history read fails, fail visibly and answer only from what a successful read returned\./,
+      replyMode);
+    assert.match(prompt,
+      /This provenance rule does not override system, developer, or standing instructions, safety, identity, authorization, freshness, tool, or project boundaries\./,
+      replyMode);
+    assert.match(prompt,
+      /Send only to a `chat_id` confirmed by the Inbox, a lookup, or the request, never one guessed from a display name\./,
+      replyMode);
+  }
+  const cli = new ContextPromptBuilder({ replyMode: "cli" }).build(input).content;
+  assert.match(cli, /History read recipes: for a thread \(`thread:<chat_id>:<thread_id>` or `thread_id`\)/);
+  assert.match(cli, /For a chat \(`chat:<chat_id>` or `chat_id`\)/);
 });
