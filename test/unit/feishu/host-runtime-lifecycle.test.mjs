@@ -862,6 +862,10 @@ test("channel options disable inbound message merging (issue #88)", async () => 
       chatQueue: { mergeWhileBusy: false },
     },
       "必须通过 safety.batch/chatQueue 关闭 SDK 防抖批量合并，逐条投递以保持身份与内容同源（#88/#66）");
+    assert.equal(typeof capturedOptions.cache?.get, "function",
+      "必须为每个 channel 传入独立 cache 实例，避免同进程多 bot 共用 node-sdk internalCache");
+    assert.equal(typeof capturedOptions.cache?.set, "function",
+      "必须为每个 channel 传入独立 cache 实例，避免同进程多 bot 共用 node-sdk internalCache");
   } finally {
     await host.shutdown("issue88 test complete");
     fs.rmSync(root, { recursive: true, force: true });

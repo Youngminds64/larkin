@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.5.52
+
+Multiple Feishu bots running in the same Larkin process no longer drop each other's group messages through a shared SDK dedup cache.
+
+- **Isolate per-channel SDK cache.** `buildLarkChannelOptions` in `HostShell` previously omitted `cache`, so `@larksuite/channel` fell back to `@larksuiteoapi/node-sdk`'s process-wide singleton `internalCache` for every bot's `SafetyPipeline` (`SeenCache` namespace `channel:seen`, keyed solely by `messageId` with a 12-hour TTL). Once 0.5.51 enabled `safety.batch.text.delayMs = 0`, the first bot to receive a group message finished `onMessage` immediately and wrote `channel:seen/<messageId>` to the shared cache before other bots in the same group received the same message, causing those bots to silently drop it as a duplicate. `buildLarkChannelOptions` now passes a fresh `createIsolatedChannelCache()` instance to every `createLarkChannel` call, isolating cross-bot dedup while preserving per-bot duplicate suppression.
+
 ## 0.5.51
 
 Inbound Feishu messages in the same chat are no longer merged across senders or threads.
