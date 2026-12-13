@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.5.54
+
+Removes the stale Agent wake restriction from the standing prompt's `Collaboration` section so it matches v0.5.38's actual wake policy (`src/feishu/message-policy.ts`).
+
+- **Symmetric wake & mention policy (`common`).** Deletes the outdated sentence `"Agent messages wake this Agent only when they explicitly @mention its name; an Agent's @all does not count."` and trims the surrounding human-only wake description down to `"Messages from people and other bots follow the same wake and mention policy (ignoring only this Bot's own); non-waking group messages still stay in Inbox."` Previously, when another bot woke an Agent in a `free` (no-mention) group, the Agent could follow that stale sentence and stay silent after polling.
+
+Standing prompt `larkin-standing-v43`, card mode `larkin-standing-v50-card`.
+
 ## 0.5.53
 
 The standing prompt is substantially trimmed per `writing-for-agents` and `skill-creator` to remove unnecessary Inbox-target restrictions, self-contradicting white-lists, and eval-overfit micro-management while preserving every core safety and protocol boundary.
