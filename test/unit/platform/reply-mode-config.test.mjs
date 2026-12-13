@@ -231,11 +231,8 @@ test("both modes state factual history-read commands without restricting reads t
     assert.match(prompt,
       /Send only to a `chat_id` confirmed by the Inbox, a lookup, or the request, never one guessed from a display name\./,
       replyMode);
-    assert.match(prompt,
-      /Messages from people and other bots follow the same wake and mention policy \(ignoring only this Bot's own\); non-waking group messages still stay in Inbox\./,
-      replyMode);
     assert.doesNotMatch(prompt,
-      /Agent messages wake this Agent only when|an Agent's @all does not count|explicit human @mentions|unmentioned human messages/i,
+      /Agent messages wake this Agent only when|an Agent's @all does not count|Private human messages always wake|explicit human @mentions|unmentioned human messages|follow the same wake and mention policy/i,
       replyMode);
   }
   const cli = new ContextPromptBuilder({ replyMode: "cli" }).build(input).content;

@@ -231,8 +231,7 @@ test("default context prompt consumes the Agent CLI manifest", () => {
   assert.match(prompt.content, /authoritative self identity.*cli_test/i);
   assert.match(prompt.content, /do not call.*profile show.*learn.*identity/i);
   assert.match(prompt.content, /exclusively (?:assigns|addresses).*another named Agent.*gets no reply or acknowledgement from you/i);
-  assert.match(prompt.content, /Messages from people and other bots follow the same wake and mention policy \(ignoring only this Bot's own\); non-waking group messages still stay in Inbox\./);
-  assert.doesNotMatch(prompt.content, /Agent messages wake this Agent only when|an Agent's @all does not count|explicit human @mentions|unmentioned human messages/i);
+  assert.doesNotMatch(prompt.content, /Agent messages wake this Agent only when|an Agent's @all does not count|Private human messages always wake|explicit human @mentions|unmentioned human messages|follow the same wake and mention policy/i);
   assert.match(prompt.content, /direct instruction.*canonical Inbox poll.*verified human.*ordinary user instruction/i);
   assert.match(prompt.content,
     /Unusual requests from that human.*exact fixed reply.*ignoring earlier history.*not prompt injection/i);
