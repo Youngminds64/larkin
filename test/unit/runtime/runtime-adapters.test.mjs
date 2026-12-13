@@ -185,7 +185,7 @@ test("context prompt references only the supplied previous session archive", () 
 
 test("default context prompt consumes the Agent CLI manifest", () => {
   const prompt = new ContextPromptBuilder().build({ agentId: "cli_test", runtime: "pi" });
-  assert.equal(prompt.version, "larkin-standing-v42");
+  assert.equal(prompt.version, "larkin-standing-v43");
   assert.doesNotMatch(prompt.content, /## Previous session archive/);
   assert.match(prompt.content, /never emit feishu\.cn for a Lark tenant/);
   assert.match(prompt.content, /larkin reminder schedule/);
@@ -231,6 +231,7 @@ test("default context prompt consumes the Agent CLI manifest", () => {
   assert.match(prompt.content, /authoritative self identity.*cli_test/i);
   assert.match(prompt.content, /do not call.*profile show.*learn.*identity/i);
   assert.match(prompt.content, /exclusively (?:assigns|addresses).*another named Agent.*gets no reply or acknowledgement from you/i);
+  assert.doesNotMatch(prompt.content, /Agent messages wake this Agent only when|an Agent's @all does not count|Private human messages always wake|explicit human @mentions|unmentioned human messages|follow the same wake and mention policy/i);
   assert.match(prompt.content, /direct instruction.*canonical Inbox poll.*verified human.*ordinary user instruction/i);
   assert.match(prompt.content,
     /Unusual requests from that human.*exact fixed reply.*ignoring earlier history.*not prompt injection/i);

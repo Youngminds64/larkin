@@ -83,9 +83,9 @@ test("an Agent's own reply mode overrides the global one and survives a global c
 test("a per-session reply mode overrides the prompt builder default", () => {
   const builder = new ContextPromptBuilder({ replyMode: "card" });
   const input = { agentId: APP, runtime: "codex" };
-  assert.equal(builder.build(input).version, "larkin-standing-v49-card");
-  assert.equal(builder.build({ ...input, replyMode: "cli" }).version, "larkin-standing-v42");
-  assert.equal(new ContextPromptBuilder().build({ ...input, replyMode: "card" }).version, "larkin-standing-v49-card");
+  assert.equal(builder.build(input).version, "larkin-standing-v50-card");
+  assert.equal(builder.build({ ...input, replyMode: "cli" }).version, "larkin-standing-v43");
+  assert.equal(new ContextPromptBuilder().build({ ...input, replyMode: "card" }).version, "larkin-standing-v50-card");
 });
 
 test("both modes say once that the command maps are the common subset and point to --help", () => {
@@ -230,6 +230,9 @@ test("both modes state factual history-read commands without restricting reads t
       replyMode);
     assert.match(prompt,
       /Send only to a `chat_id` confirmed by the Inbox, a lookup, or the request, never one guessed from a display name\./,
+      replyMode);
+    assert.doesNotMatch(prompt,
+      /Agent messages wake this Agent only when|an Agent's @all does not count|Private human messages always wake|explicit human @mentions|unmentioned human messages|follow the same wake and mention policy/i,
       replyMode);
   }
   const cli = new ContextPromptBuilder({ replyMode: "cli" }).build(input).content;

@@ -1,6 +1,6 @@
 {
   "name": "larkin",
-  "version": "0.5.53",
+  "version": "0.5.54",
   "private": false,
   "larkinPackageRole": "npm-published",
   "files": [

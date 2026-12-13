@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.5.54
+
+Removes the stale host wake-policy paragraph from the standing prompt's `Collaboration` section.
+
+- **Drop stale wake exposition (`common`).** Deletes the outdated paragraph (`"Private human messages always wake this Agent. ... Agent messages wake this Agent only when they explicitly @mention its name; an Agent's @all does not count."`). Wake decisions are owned by the host (`src/feishu/message-policy.ts`, v0.5.38), and the stale Agent-only clause caused an Agent woken by another bot in a `free` (no-mention) group to stay silent after polling. `Collaboration` now keeps only envelope metadata boundaries and `@mention` rules.
+
+Standing prompt `larkin-standing-v43`, card mode `larkin-standing-v50-card`.
+
 ## 0.5.53
 
 The standing prompt is substantially trimmed per `writing-for-agents` and `skill-creator` to remove unnecessary Inbox-target restrictions, self-contradicting white-lists, and eval-overfit micro-management while preserving every core safety and protocol boundary.
