@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.5.55
+
+Feishu event channels and the local supervisor now self-heal across macOS sleep / DarkWake / prolonged network outages instead of killing the daemon and exhausting the restart budget in under 2 seconds.
+
+- **Strict permanent credential vs. recoverable error classification (`HostShell`).** Only unmistakable Feishu permanent credential failures (error codes `10014` / `20005`, `tenant_access_token` codes `10002` / `10003` / `10014` / `20005`, WS `pullConnectConfig` `code=514`, or explicit invalid `app_id` / `app_secret` messages, inspected across `@larksuite/channel`'s `error.cause` chain) fail fast and terminate the daemon. Network/DNS/proxy outages, HTTP 5xx, `keepalive.onUnrecoverable`, `bot identity unavailable`, and bounded `disconnect` timeouts/rejections are treated as recoverable and never kill the daemon.
+- **Unified in-process capped backoff reconnect.** Both startup and hot-attached (`hotUpsert`) Agents now share one per-Agent channel controller with bounded non-fatal cleanup, reentrancy guards, `2s -> 4s -> ... -> 60s` capped exponential backoff with negative jitter and no 5-attempt cap, backoff reset on connect recovery or sleep/wake clock jumps, and accurate `reconnectingAt` / `connectedAt` / `recentErrors` status projection.
+- **Resilient supervisor daemon restart budget (`run.ts`).** Replaces the 3-restarts-in-1.75s (`250ms / 500ms / 1000ms`) daemon crash loop with a 5-restart / 300s sliding window, `1s -> 2s -> 4s -> 8s -> 16s` (30s cap) backoff, and healthy-uptime reset after 60s, while preserving bounded exit on permanent fatal failures.
+
 ## 0.5.54
 
 Removes the stale host wake-policy paragraph from the standing prompt's `Collaboration` section.

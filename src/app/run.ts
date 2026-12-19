@@ -66,6 +66,60 @@ async function waitForChildExit(child: ChildProcess, timeoutMs: number): Promise
   });
 }
 
+export interface DaemonRestartPolicy {
+  maxRestarts: number;
+  windowMs: number;
+  baseDelayMs: number;
+  maxDelayMs: number;
+  healthyUptimeMs: number;
+}
+
+export const DEFAULT_DAEMON_RESTART_POLICY: DaemonRestartPolicy = {
+  maxRestarts: 5,
+  windowMs: 300_000,
+  baseDelayMs: 1_000,
+  maxDelayMs: 30_000,
+  healthyUptimeMs: 60_000,
+};
+
+export type DaemonRestartDecision =
+  | { restart: true; attempt: number; maxRestarts: number; delayMs: number }
+  | { restart: false; crashesInWindow: number; maxRestarts: number; windowMs: number };
+
+/**
+ * Evaluate bounded supervisor restart policy for unexpected daemon exits.
+ * Resets prior crash history after a healthy uptime run, applies capped
+ * exponential backoff (1s -> 2s -> 4s -> 8s -> 16s by default), and stops
+ * once the sliding-window budget is exhausted so permanent fatal failures
+ * cannot spin forever.
+ */
+export function evaluateDaemonRestart(
+  crashTimestamps: number[],
+  now: number,
+  launchedAt: number,
+  policy: DaemonRestartPolicy = DEFAULT_DAEMON_RESTART_POLICY,
+): DaemonRestartDecision {
+  if (policy.healthyUptimeMs > 0 && launchedAt > 0 && now - launchedAt >= policy.healthyUptimeMs) {
+    crashTimestamps.length = 0;
+  }
+  crashTimestamps.push(now);
+  const cutoff = now - policy.windowMs;
+  while (crashTimestamps.length > 0 && crashTimestamps[0] < cutoff) {
+    crashTimestamps.shift();
+  }
+  if (crashTimestamps.length > policy.maxRestarts) {
+    return {
+      restart: false,
+      crashesInWindow: crashTimestamps.length,
+      maxRestarts: policy.maxRestarts,
+      windowMs: policy.windowMs,
+    };
+  }
+  const attempt = crashTimestamps.length;
+  const delayMs = Math.min(policy.maxDelayMs, policy.baseDelayMs * 2 ** (attempt - 1));
+  return { restart: true, attempt, maxRestarts: policy.maxRestarts, delayMs };
+}
+
 export async function stopDashboardWithinBound(
   child: ChildProcess,
   configDir: string,
@@ -228,16 +282,31 @@ export async function main(): Promise<void> {
     ? { command: process.execPath, args: [path.resolve(process.env.LARKIN_TEST_DAEMON_SCRIPT)] }
     : internalCommandSpec("runtime-process", [], runtimeEnv);
   let daemon!: ChildProcess;
+  let daemonLaunchedAt = 0;
   const daemonCrashes: number[] = [];
   let daemonRestartTimer: NodeJS.Timeout | null = null;
+  const dryRunPolicyOverride = (name: string, fallback: number): number => {
+    if (!argv.includes("--dry-run") || process.env.LARKIN_FEISHU_DRYRUN !== "1") return fallback;
+    const raw = process.env[name];
+    if (raw === undefined || raw === "") return fallback;
+    const parsed = Number(raw);
+    return Number.isFinite(parsed) && parsed > 0 ? parsed : fallback;
+  };
+  const daemonRestartPolicy: DaemonRestartPolicy = {
+    maxRestarts: Math.max(1, Math.floor(dryRunPolicyOverride("LARKIN_TEST_DAEMON_RESTART_MAX_ATTEMPTS", DEFAULT_DAEMON_RESTART_POLICY.maxRestarts))),
+    windowMs: dryRunPolicyOverride("LARKIN_TEST_DAEMON_RESTART_WINDOW_MS", DEFAULT_DAEMON_RESTART_POLICY.windowMs),
+    baseDelayMs: dryRunPolicyOverride("LARKIN_TEST_DAEMON_RESTART_BASE_MS", DEFAULT_DAEMON_RESTART_POLICY.baseDelayMs),
+    maxDelayMs: dryRunPolicyOverride("LARKIN_TEST_DAEMON_RESTART_MAX_MS", DEFAULT_DAEMON_RESTART_POLICY.maxDelayMs),
+    healthyUptimeMs: dryRunPolicyOverride("LARKIN_TEST_DAEMON_HEALTHY_UPTIME_MS", DEFAULT_DAEMON_RESTART_POLICY.healthyUptimeMs),
+  };
   let resolveDaemonFinal: ((result: { code: number | null; signal: NodeJS.Signals | null }) => void) | null = null;
   const daemonFinal = new Promise<{ code: number | null; signal: NodeJS.Signals | null }>((resolve) => { resolveDaemonFinal = resolve; });
 
   // Erlang-style supervision: the supervisor restarts the daemon with a bounded
-  // recovery budget (3 restarts per 60s window, exponential backoff) instead of
-  // exiting on transient failures (e.g. network/proxy ECONNRESET during Feishu
-  // auth). Only when the budget is exhausted does the supervisor exit so the
-  // external process manager (launchd) takes over as the final respawn layer.
+  // recovery budget (5 restarts per 5-minute window, 1s->2s->4s->8s->16s capped
+  // exponential backoff, reset after 60s healthy uptime) so brief external outages
+  // cannot burn the budget in <2s, while permanent fatal failures still exit
+  // cleanly so an external process manager (launchd) can take over.
   let initialRefreshPending = true;
   const launchDaemon = (): void => {
     if (initialRefreshPending) initialRefreshPending = false;
@@ -247,6 +316,7 @@ export async function main(): Promise<void> {
       resolveDaemonFinal?.({ code: null, signal: null });
       return;
     }
+    daemonLaunchedAt = Date.now();
     daemon = spawn(daemonSpec.command, daemonSpec.args, { env: runtimeEnv, stdio: "inherit" });
     for (const agent of agents) traceProcessBoundary(runtimeEnv, "supervisor:daemon-spawned", { configDir, agentId: agent.agentId, targetDir: path.join(configDir, "providers", "pi", agent.agentId), childPid: daemon.pid ?? null });
     daemon.once("exit", (code, signal) => {
@@ -254,16 +324,14 @@ export async function main(): Promise<void> {
         resolveDaemonFinal?.({ code, signal });
         return;
       }
-      const now = Date.now();
-      daemonCrashes.push(now);
-      while (daemonCrashes[0] < now - 60_000) daemonCrashes.shift();
-      if (daemonCrashes.length > 3) {
-        console.error(`✗ daemon 60 秒内连续退出超过 3 次；统一 supervisor 退出，交由外部进程管理器重启`);
+      const decision = evaluateDaemonRestart(daemonCrashes, Date.now(), daemonLaunchedAt, daemonRestartPolicy);
+      if (!decision.restart) {
+        console.error(`✗ daemon ${Math.round(decision.windowMs / 1_000)} 秒内连续退出超过 ${decision.maxRestarts} 次；统一 supervisor 退出，交由外部进程管理器重启`);
         resolveDaemonFinal?.({ code, signal });
         return;
       }
-      const delay = 250 * 2 ** (daemonCrashes.length - 1);
-      console.error(`[start] daemon 异常退出，${delay}ms 后重启（${daemonCrashes.length}/3）`);
+      const delay = decision.delayMs;
+      console.error(`[start] daemon 异常退出，${delay}ms 后重启（${decision.attempt}/${decision.maxRestarts}）`);
       daemonRestartTimer = setTimeout(() => {
         daemonRestartTimer = null;
         if (stopping) return;
