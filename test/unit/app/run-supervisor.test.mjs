@@ -6,6 +6,7 @@ import { spawn } from "node:child_process";
 import { test } from "bun:test";
 import { fileURLToPath } from "node:url";
 import {
+  createActiveUptimeClock,
   DEFAULT_DAEMON_RESTART_POLICY,
   evaluateDaemonRestart,
 } from "../../../dist/app/run.mjs";
@@ -89,6 +90,88 @@ test("evaluateDaemonRestart resets crash history after healthy uptime or sliding
     healthyUptimeMs: 60_000,
   });
   assert.deepEqual(capped, { restart: true, attempt: 8, maxRestarts: 10, delayMs: 30_000 });
+});
+
+test("createActiveUptimeClock excludes simulated macOS sleep/clock jumps so crash budget is not falsely cleared", async () => {
+  let virtualNow = 10_000;
+  const clock = createActiveUptimeClock({
+    nowMs: () => virtualNow,
+    tickIntervalMs: 1_000,
+    maxTickDeltaMs: 5_000,
+    autoStart: false,
+  });
+  const crashes = [];
+
+  // Record 4 quick crashes before sleep.
+  for (let i = 1; i <= 4; i += 1) {
+    const launchedAt = clock.now();
+    virtualNow += 500;
+    const decision = evaluateDaemonRestart(crashes, clock.now(), launchedAt);
+    assert.equal(decision.restart, true);
+    assert.equal(decision.attempt, i);
+  }
+  assert.equal(crashes.length, 4);
+
+  // 5th daemon runs 3s actively, then macOS sleeps 2 minutes (> 60s healthyUptimeMs) and daemon crashes on wake.
+  const launchedBeforeShortSleep = clock.now();
+  for (let s = 0; s < 3; s += 1) {
+    virtualNow += 1_000;
+    clock.tick();
+  }
+  virtualNow += 120_000; // simulated system sleep jump
+  const afterShortSleep = evaluateDaemonRestart(crashes, clock.now(), launchedBeforeShortSleep);
+  assert.deepEqual(afterShortSleep, {
+    restart: true,
+    attempt: 5,
+    maxRestarts: 5,
+    delayMs: 16_000,
+  });
+
+  // 6th daemon runs 1s actively, then macOS sleeps 10 minutes (> 300s windowMs) and daemon crashes on wake.
+  // Neither healthyUptimeMs nor the 5-minute crash window may be fooled by the sleep jump.
+  const launchedBeforeLongSleep = clock.now();
+  virtualNow += 1_000;
+  clock.tick();
+  virtualNow += 600_000; // simulated 10-minute sleep jump
+  const afterLongSleep = evaluateDaemonRestart(crashes, clock.now(), launchedBeforeLongSleep);
+  assert.deepEqual(afterLongSleep, {
+    restart: false,
+    crashesInWindow: 6,
+    maxRestarts: 5,
+    windowMs: 300_000,
+  });
+
+  // Backward clock jump (NTP step) never reduces or corrupts active uptime.
+  const beforeBackward = clock.now();
+  virtualNow -= 60_000;
+  assert.equal(clock.now(), beforeBackward);
+
+  // Genuine active awake uptime >= 60s (even starting at launchedAt = 0) DOES reset crash history.
+  let awakeNow = 50_000;
+  const awakeClock = createActiveUptimeClock({
+    nowMs: () => awakeNow,
+    tickIntervalMs: 1_000,
+    maxTickDeltaMs: 5_000,
+    autoStart: false,
+  });
+  const resetCrashes = [0, 0, 0, 0];
+  const launchedAtZero = awakeClock.now();
+  assert.equal(launchedAtZero, 0);
+  for (let s = 0; s < 65; s += 1) {
+    awakeNow += 1_000;
+    awakeClock.tick();
+  }
+  const afterAwakeRun = evaluateDaemonRestart(resetCrashes, awakeClock.now(), launchedAtZero);
+  assert.deepEqual(afterAwakeRun, { restart: true, attempt: 1, maxRestarts: 5, delayMs: 1_000 });
+
+  // Smoke-check live heartbeat timer advances and cleans up on stop().
+  const liveClock = createActiveUptimeClock({ tickIntervalMs: 15, maxTickDeltaMs: 500 });
+  try {
+    await new Promise((resolve) => setTimeout(resolve, 45));
+    assert.ok(liveClock.now() >= 20, "live active uptime clock should accumulate awake time");
+  } finally {
+    liveClock.stop();
+  }
 });
 
 function setupSupervisorFixture(prefix, agentId, daemonScriptBody) {

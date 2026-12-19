@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.5.56
+
+Hardens Feishu permanent credential classification, supervisor active-uptime accounting across macOS sleep, and hot-attach pre-activation keepalive handling.
+
+- **Complete permanent Feishu credential code coverage (`HostShell`).** Adds Feishu OpenAPI invalid-credential codes `10002` (`invalid app_id`) and `10003` (`invalid app_secret` / auth param) to `PERMANENT_FEISHU_CREDENTIAL_CODES` (and structured text matching), plus top-level `msg` inspection, so `@larksuiteoapi/node-sdk` / HTTP error objects (`{ code, msg }`, `{ response: { data: { code, msg } } }`, nested `error.cause`) fail fast consistently.
+- **Sleep-immune supervisor active-uptime clock (`run.ts`).** Replaces raw wall-clock `Date.now()` uptime and crash-window tracking in the daemon supervisor with `createActiveUptimeClock`, which accumulates bounded heartbeat deltas so macOS sleep / clock jumps neither trigger false `healthyUptimeMs` resets nor falsely expire the 5-minute crash window.
+- **Pre-activation `onUnrecoverable` handling for `hotUpsert` (`HostShell`).** Tracks `keepalive.onUnrecoverable` fired on a candidate channel before activation: failures during `connectCandidate` roll back cleanly without disturbing the existing channel, while failures occurring after old-channel disconnect / commit immediately trigger `scheduleReconnect` once `activate()` binds `ctrl.channel`.
+
 ## 0.5.55
 
 Feishu event channels and the local supervisor now self-heal across macOS sleep / DarkWake / prolonged network outages instead of killing the daemon and exhausting the restart budget in under 2 seconds.

@@ -55,11 +55,38 @@ async function waitUntil(predicate, timeoutMs = 2_000) {
 
 test("isPermanentFeishuCredentialError strictly separates permanent Feishu credential errors from transient errors", () => {
   // Real @larksuite/channel & @larksuiteoapi/node-sdk permanent credential errors:
+  assert.equal(isPermanentFeishuCredentialError({ code: 10002, msg: "invalid app_id" }), true);
+  assert.equal(isPermanentFeishuCredentialError({ code: 10003, msg: "invalid param" }), true);
+  assert.equal(isPermanentFeishuCredentialError({ code: "10002", msg: "invalid app_id" }), true);
+  assert.equal(isPermanentFeishuCredentialError({ code: "10003", msg: "invalid param" }), true);
+  assert.equal(isPermanentFeishuCredentialError({ response: { data: { code: 10002, msg: "invalid app_id" } } }), true);
+  assert.equal(isPermanentFeishuCredentialError({ response: { data: { code: 10003, msg: "invalid param" } } }), true);
   assert.equal(isPermanentFeishuCredentialError({ response: { data: { code: 10014, msg: "app secret invalid" } } }), true);
   assert.equal(isPermanentFeishuCredentialError({ response: { data: { code: 20005, msg: "invalid app_id or app_secret" } } }), true);
+  assert.equal(isPermanentFeishuCredentialError({ msg: "app_secret invalid" }), true);
+  assert.equal(isPermanentFeishuCredentialError(new Error('{"code": 10002, "msg": "invalid"}')), true);
+  assert.equal(isPermanentFeishuCredentialError(new Error("err_code=10003")), true);
   assert.equal(isPermanentFeishuCredentialError(new Error("failed to get tenant_access_token, code: 10014, msg: app secret invalid")), true);
   assert.equal(isPermanentFeishuCredentialError(new Error("failed to get tenant_access_token, code: 20005, msg: invalid app_secret")), true);
   assert.equal(isPermanentFeishuCredentialError(new Error("failed to get tenant_access_token, code: 10003, msg: invalid param")), true);
+  assert.equal(
+    isPermanentFeishuCredentialError(
+      Object.assign(
+        new Error("could not resolve bot identity via /open-apis/bot/v3/info — required for channel to function"),
+        { cause: { response: { data: { code: 10002, msg: "invalid app_id" } } } },
+      ),
+    ),
+    true,
+  );
+  assert.equal(
+    isPermanentFeishuCredentialError(
+      Object.assign(
+        new Error("could not resolve bot identity via /open-apis/bot/v3/info — required for channel to function"),
+        { cause: { code: 10003, msg: "invalid param" } },
+      ),
+    ),
+    true,
+  );
   assert.equal(
     isPermanentFeishuCredentialError(
       Object.assign(
@@ -104,6 +131,8 @@ test("isPermanentFeishuCredentialError strictly separates permanent Feishu crede
   assert.equal(isPermanentFeishuCredentialError(new Error("WebSocket handshake did not complete within 15000ms")), false);
   assert.equal(isPermanentFeishuCredentialError(new Error("WebSocket connect failed: pullConnectConfig failed: code=1, msg=system busy")), false);
   assert.equal(isPermanentFeishuCredentialError(new Error("WebSocket connect failed: pullConnectConfig failed: code=1000040350, msg=exceed_conn_limit")), false);
+  assert.equal(isPermanentFeishuCredentialError(new Error("connect ECONNREFUSED 127.0.0.1:10002")), false);
+  assert.equal(isPermanentFeishuCredentialError(new Error("connect ECONNREFUSED 127.0.0.1:10003")), false);
   assert.equal(isPermanentFeishuCredentialError(new Error("connect ECONNREFUSED 127.0.0.1:10014")), false);
   assert.equal(isPermanentFeishuCredentialError(new Error("connect ECONNREFUSED 127.0.0.1:20005")), false);
   assert.equal(isPermanentFeishuCredentialError(new Error("Request failed with status code 401 unauthorized")), false);
@@ -461,6 +490,165 @@ test("hot-attached Agent self-heals on keepalive.onUnrecoverable without disturb
     addedChannels[2].options.keepalive.onUnrecoverable(new Error("second wake blip"));
     assert.ok(await waitUntil(() => addedChannels.length === 4 && readAddedStatus().reconnectingAt === null, 2_000));
     assert.equal(exits.length, 0);
+  } finally {
+    await host.shutdown("test complete");
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("hotUpsert rolls back cleanly when candidate channel fires onUnrecoverable during connect", async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "larkin-hot-pre-rollback-"));
+  fs.chmodSync(root, 0o700);
+  const existing = agentConfig(root, "cli_hotPreRollbackA1", "secret-v1");
+  const updated = agentConfig(root, "cli_hotPreRollbackA1", "secret-v2");
+  const runtimeHost = stubRuntimeHost();
+  let rollbacks = 0;
+  let commits = 0;
+  runtimeHost.stage = async () => ({
+    readiness: { runtime: "codex", state: "ready" },
+    async commit() { commits += 1; },
+    async rollback() { rollbacks += 1; },
+  });
+  const created = [];
+  const exits = [];
+
+  const channelPackage = {
+    createLarkChannel(options) {
+      const index = created.length;
+      const channel = {
+        index,
+        options,
+        disconnected: 0,
+        botIdentity: { openId: "ou_hot_rollback", name: "Rollback Bot" },
+        rawClient: null,
+        dispatcher: { register() {} },
+        on() {},
+        async connect() {
+          if (index === 1) {
+            // Fire onUnrecoverable while candidate connect() is still pending (never resolves on its own).
+            queueMicrotask(() => options.keepalive.onUnrecoverable(new Error("keepalive unrecoverable during candidate connect")));
+            await new Promise(() => {});
+          }
+        },
+        async disconnect() { channel.disconnected += 1; },
+      };
+      created.push(channel);
+      return channel;
+    },
+  };
+
+  const host = createHostShell({
+    env: {
+      LARKIN_HOME: root,
+      LARKIN_CONFIG_DIR: root,
+      LARKIN_SERVER_ID: "server-hot-pre-rollback",
+      LARKIN_AGENTS_CONFIG: JSON.stringify([existing]),
+      LARKIN_INBOUND_DROUGHT_SEC: "0",
+    },
+    runtimeHost,
+    channelPackage,
+    eventSourceStartDelayMs: 0,
+    channelReconnectBaseDelayMs: 15,
+    onOrderedShutdownComplete: (code) => exits.push(code),
+  });
+
+  try {
+    await host.start();
+    assert.ok(await waitUntil(() => created.length === 1));
+
+    await assert.rejects(
+      () => host.upsertAgent(updated),
+      /keepalive unrecoverable during candidate connect/,
+    );
+    assert.equal(created.length, 2, "must not spawn stray reconnect loop for rolled-back candidate");
+    assert.equal(created[1].disconnected, 1, "failed candidate channel must be disconnected on rollback");
+    assert.equal(created[0].disconnected, 0, "existing channel must remain untouched on pre-commit rollback");
+    assert.equal(rollbacks, 1, "staged runtime must roll back");
+    assert.equal(commits, 0, "staged runtime must not commit");
+    assert.equal(exits.length, 0);
+
+    // Late duplicate onUnrecoverable on discarded candidate must be ignored.
+    created[1].options.keepalive.onUnrecoverable(new Error("late duplicate"));
+    await new Promise((resolve) => setTimeout(resolve, 40));
+    assert.equal(created.length, 2);
+  } finally {
+    await host.shutdown("test complete");
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("hotUpsert immediately triggers reconnect when candidate channel fires onUnrecoverable before activation", async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "larkin-hot-pre-activate-"));
+  fs.chmodSync(root, 0o700);
+  const existing = agentConfig(root, "cli_hotPreActivateA1", "secret-v1");
+  const updated = agentConfig(root, "cli_hotPreActivateA1", "secret-v2");
+  const runtimeHost = stubRuntimeHost();
+  const created = [];
+  const exits = [];
+
+  const channelPackage = {
+    createLarkChannel(options) {
+      const index = created.length;
+      const channel = {
+        index,
+        options,
+        disconnected: 0,
+        botIdentity: { openId: "ou_hot_pre_activate", name: "PreActivate Bot" },
+        rawClient: null,
+        dispatcher: { register() {} },
+        on() {},
+        async connect() {},
+        async disconnect() {
+          channel.disconnected += 1;
+          if (index === 0) {
+            // While hotUpsert is awaiting oldChannel.disconnect() — after connectCandidate returned
+            // but BEFORE ctrl.channel = nextChannel and activate() — candidate channel[1] hits onUnrecoverable.
+            await new Promise((resolve) => setTimeout(resolve, 10));
+            created[1].options.keepalive.onUnrecoverable(new Error("keepalive lost before activation"));
+          }
+        },
+      };
+      created.push(channel);
+      return channel;
+    },
+  };
+
+  const statusFile = path.join(existing.stateDir, "status.json");
+  const readStatus = () => (fs.existsSync(statusFile) ? JSON.parse(fs.readFileSync(statusFile, "utf8")) : {});
+  const host = createHostShell({
+    env: {
+      LARKIN_HOME: root,
+      LARKIN_CONFIG_DIR: root,
+      LARKIN_SERVER_ID: "server-hot-pre-activate",
+      LARKIN_AGENTS_CONFIG: JSON.stringify([existing]),
+      LARKIN_INBOUND_DROUGHT_SEC: "0",
+    },
+    runtimeHost,
+    channelPackage,
+    eventSourceStartDelayMs: 0,
+    channelReconnectBaseDelayMs: 15,
+    channelReconnectMaxDelayMs: 60,
+    channelReconnectJitterRatio: 0,
+    onOrderedShutdownComplete: (code) => exits.push(code),
+  });
+
+  try {
+    await host.start();
+    assert.ok(await waitUntil(() => created.length === 1 && readStatus().connectedVia === "channel"));
+
+    assert.equal(await host.upsertAgent(updated), "updated");
+
+    // Pre-activation onUnrecoverable must NOT be silently dropped: activate() must trigger
+    // scheduleReconnect on channel[1], disconnect channel[1], and recover with channel[2].
+    assert.ok(
+      await waitUntil(() => created.length === 3 && readStatus().reconnectingAt === null && readStatus().connectedVia === "channel", 2_000),
+      `pre-activation onUnrecoverable was dropped; created=${created.length}`,
+    );
+    assert.equal(created[0].disconnected, 1, "old channel disconnected during handover");
+    assert.equal(created[1].disconnected, 1, "unrecoverable candidate disconnected by reconnect loop");
+    assert.equal(created[2].disconnected, 0, "replacement channel stays connected");
+    assert.equal(exits.length, 0);
+    assert.match(JSON.stringify(readStatus().recentErrors || []), /keepalive 无法恢复事件连接/);
   } finally {
     await host.shutdown("test complete");
     fs.rmSync(root, { recursive: true, force: true });
