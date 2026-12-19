@@ -212,11 +212,15 @@ export function buildLarkChannelOptions(
   };
 }
 
-// Feishu OpenAPI permanent credential error codes (invalid app_secret / app_id).
+// Feishu OpenAPI permanent credential error codes:
+// - 10002: invalid app_id
+// - 10003: invalid app_secret / token auth param
+// - 10014: app secret invalid
+// - 20005: invalid app_id or app_secret
 // Transient errors (DNS, proxy 401/403/5xx, WS handshake timeout, system_busy=1,
 // exceed_conn_limit=1000040350, bot identity unavailable) must NOT be listed here.
-const PERMANENT_FEISHU_CREDENTIAL_CODES = new Set([10014, 20005]);
-const PERMANENT_CREDENTIAL_CODE_TEXT_RE = /(?:(?:\berr_?code|\bcode)\s*[:=\s]\s*|["']code["']\s*:\s*|\bfeishu\s+)["']?(?:10014|20005)\b/i;
+const PERMANENT_FEISHU_CREDENTIAL_CODES = new Set([10002, 10003, 10014, 20005]);
+const PERMANENT_CREDENTIAL_CODE_TEXT_RE = /(?:(?:\berr_?code|\bcode)\s*[:=\s]\s*|["']code["']\s*:\s*|\bfeishu\s+)["']?(?:10002|10003|10014|20005)\b/i;
 const PERMANENT_TENANT_TOKEN_CODE_RE = /\bfailed\s+to\s+get\s+tenant_access_token,\s*code:\s*(?:10002|10003|10014|20005)\b/i;
 const PERMANENT_WS_AUTH_FAILED_RE = /\bpullConnectConfig\s+failed:\s*code=514\b/i;
 const PERMANENT_CREDENTIAL_MESSAGE_RE = /\b(?:(?:app[_ ]?secret|app[_ ]?id)\s+(?:is\s+)?(?:invalid|incorrect|wrong|mismatch|expired|revoked)|(?:invalid|incorrect|wrong)\s+(?:app[_ ]?secret|app[_ ]?id|client[_ ]?secret)|invalid_client|client_secret_invalid|app_secret_invalid)\b/i;
@@ -258,7 +262,7 @@ export function isPermanentFeishuCredentialError(error: unknown): boolean {
       const parsed = numericFeishuCode(candidateCode);
       if (parsed !== null && PERMANENT_FEISHU_CREDENTIAL_CODES.has(parsed)) return true;
     }
-    for (const candidateText of [responseData?.msg, data?.msg, nestedError?.msg, record.message]) {
+    for (const candidateText of [responseData?.msg, data?.msg, nestedError?.msg, record.msg, record.message]) {
       if (typeof candidateText !== "string" || !candidateText) continue;
       if (matchesText(candidateText)) return true;
     }
@@ -1452,14 +1456,31 @@ export function createHostShell({
         });
     };
     const connectCandidate = async (agent: ConfiguredAgent): Promise<{
-      channel: LarkChannel; activate(): void;
+      channel: LarkChannel; activate(): void; discard(): void;
     }> => {
       const { createLarkChannel } = channelPackage ?? channelSdk as unknown as ChannelPackage;
       let channel!: LarkChannel;
+      let preActivationUnrecoverable: { error: unknown } | null = null;
+      let activated = false;
+      let discarded = false;
+      let rejectPreConnect: ((error: unknown) => void) | null = null;
       channel = createLarkChannel(buildLarkChannelOptions(agent, {
         onUnrecoverable: (error: unknown) => {
+          if (discarded || shuttingDown || fataling) return;
+          if (!activated) {
+            if (!preActivationUnrecoverable
+              || (!isPermanentFeishuCredentialError(preActivationUnrecoverable.error) && isPermanentFeishuCredentialError(error))) {
+              preActivationUnrecoverable = { error };
+            }
+            if (rejectPreConnect) {
+              const reject = rejectPreConnect;
+              rejectPreConnect = null;
+              reject(error ?? new Error("keepalive unrecoverable before candidate activation"));
+            }
+            return;
+          }
           const ctrl = controllers.get(agent.agentId);
-          if (!ctrl || ctrl.channel !== channel || shuttingDown || fataling) return;
+          if (!ctrl || ctrl.channel !== channel) return;
           log(`keepalive 无法恢复事件连接，触发进程内重连 agent=${ctrl.agent.name}`);
           scheduleReconnect(ctrl, channel, "keepalive 无法恢复事件连接", error);
         },
@@ -1475,22 +1496,57 @@ export function createHostShell({
           : Promise.resolve({ toast: { type: "info", content: "Agent 配置切换中，请稍后重试。" } }),
       });
       channelBusiness.registerReadReceipts(agent, channel.dispatcher);
+      const throwIfPreActivationUnrecoverable = (): void => {
+        if (!preActivationUnrecoverable) return;
+        throw preActivationUnrecoverable.error ?? new Error("keepalive unrecoverable before candidate activation");
+      };
       try {
-        await channel.connect();
+        const connectPromise = channel.connect();
+        // Prevent unhandled rejection if onUnrecoverable wins the race while connect() rejects later.
+        connectPromise.catch(() => {});
+        await new Promise<void>((resolve, reject) => {
+          if (preActivationUnrecoverable) {
+            reject(preActivationUnrecoverable.error ?? new Error("keepalive unrecoverable before candidate activation"));
+            return;
+          }
+          rejectPreConnect = reject;
+          connectPromise.then(
+            () => { rejectPreConnect = null; resolve(); },
+            (error) => { rejectPreConnect = null; reject(error); },
+          );
+        });
+        throwIfPreActivationUnrecoverable();
         if (!channel.botIdentity?.openId) throw new Error(`Agent ${agent.agentId} channel 已连接但 bot identity 不可用`);
         await channelBusiness.connected(agent, channel);
+        throwIfPreActivationUnrecoverable();
         await replayPendingDocumentComments(agent, channel);
-        let activated = false;
+        throwIfPreActivationUnrecoverable();
         const activate = (): void => {
-          if (activated) return;
+          if (activated || discarded) return;
           activated = true;
           active = true;
           channelBusiness.registerCardActions(agent, channel.dispatcher);
           for (const message of queuedMessages.splice(0)) handlers.message(message);
           for (const comment of queuedComments.splice(0)) void handlers.comment(comment);
+          if (preActivationUnrecoverable) {
+            const pending = preActivationUnrecoverable;
+            preActivationUnrecoverable = null;
+            const ctrl = controllers.get(agent.agentId);
+            if (ctrl && ctrl.channel === channel && !shuttingDown && !fataling) {
+              log(`keepalive 在候选 channel 激活前报告不可恢复，触发进程内重连 agent=${ctrl.agent.name}`);
+              scheduleReconnect(ctrl, channel, "keepalive 无法恢复事件连接", pending.error);
+            }
+          }
         };
-        return { channel, activate };
+        const discard = (): void => {
+          discarded = true;
+          rejectPreConnect = null;
+          preActivationUnrecoverable = null;
+        };
+        return { channel, activate, discard };
       } catch (error) {
+        discarded = true;
+        rejectPreConnect = null;
         await disconnectWithinBound(channel).catch(() => {});
         throw error;
       }
@@ -1580,6 +1636,7 @@ export function createHostShell({
       if (oldChannel) {
         try { await disconnectWithinBound(oldChannel); }
         catch (error) {
+          nextConnection.discard();
           await disconnectWithinBound(nextChannel).catch(() => {});
           if (staged) await staged.rollback("hot update old channel rollback");
           else await runtimeHost.stop(candidate.agentId, "hot update old channel rollback");
@@ -1596,6 +1653,7 @@ export function createHostShell({
       if (staged) {
         try { await staged.commit(); }
         catch (error) {
+          nextConnection.discard();
           await disconnectWithinBound(nextChannel).catch(() => {});
           throw error;
         }
