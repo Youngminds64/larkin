@@ -380,7 +380,7 @@ test("a press on any Agent card becomes one Inbox row carrying the lark-cli card
   const card = JSON.stringify({ schema: "2.0", body: { elements: [] } });
   const f = eventFixture({ async request(input) { requests.push(input); return { code: 0, data: { items: [{ body: { content: card } }] } }; } });
   try {
-    const value = { ruzai_action: "claim", issue: "42" };
+    const value = { action: "claim", issue: "42" };
     const response = await f.press("evt_any_1", { tag: "button", value, name: "claim_btn" });
     assert.deepEqual(response, { toast: { type: "info", content: "收到，处理中" } }, "the ack is a fixed toast and never a card");
     assert.deepEqual(requests, [{ url: "/open-apis/im/v1/messages/om_agentCard?card_msg_content_type=user_card_content", method: "GET" }]);

@@ -20,7 +20,7 @@ import {
   ProcessingEyeOrchestrator,
   shouldShowProcessingEye,
 } from "./host-processing-eye.js";
-import { inboxRowWakesAgent, projectInboxEnvelope, targetKeyOfInboxEnvelope } from "../agent/inbox-projection.js";
+import { consumedDeliveryMessageIds, inboxRowIsUnconsumedWakingBacklog, projectInboxEnvelope, targetKeyOfInboxEnvelope } from "../agent/inbox-projection.js";
 import { HostReminderOrchestrator } from "../agent/host-reminder-orchestrator.js";
 import { boundedInboxAuditDiagnostic, InboxAuditHeartbeat, INBOX_AUDIT_CADENCE_MS } from "../agent/inbox-audit-heartbeat.js";
 import { discardInboxAuditTargetRetry, enqueueInboxAuditTargetRetry, hasPendingInboxAuditTargets, inboxAuditRegistryFile, inboxAuditRetryFile, observeInboxAuditTarget, reconcileInboxAuditTargetRetries } from "../agent/missed-outbound-scan.js";
@@ -445,6 +445,7 @@ export function createHostShell({
   channelReconnectJitterRatio = 0.2,
   channelClockJumpThresholdMs = 30_000,
   nowMs = () => Date.now(),
+  redeliveryDelayMs = 5_000,
   execFileImpl = execFile,
   managedCliForAgent = (agent: ConfiguredAgent) => managedOfficialLarkCli(agent, env),
   reconcileAgentWorkspaceImpl = reconcileAgentWorkspace,
@@ -463,6 +464,7 @@ export function createHostShell({
   channelReconnectJitterRatio?: number;
   channelClockJumpThresholdMs?: number;
   nowMs?: () => number;
+  redeliveryDelayMs?: number;
   execFileImpl?: typeof execFile;
   managedCliForAgent?: (agent: ConfiguredAgent) => ReturnType<typeof managedOfficialLarkCli>;
   reconcileAgentWorkspaceImpl?: typeof reconcileAgentWorkspace;
@@ -1840,7 +1842,7 @@ export function createHostShell({
       if (message.status === "active") {
         const redeliveryTimer = setTimeout(() => {
           void reminder.redeliverUnread(agent).catch((error) => log("启动补投失败", errorMessage(error)));
-        }, 5_000);
+        }, redeliveryDelayMs);
         redeliveryTimer.unref?.();
       }
       if (message.status === "error" && message.error) hostState.recordStatusError(agent, safeRuntimeStatusDiagnostic(message.error));
@@ -1986,7 +1988,13 @@ export function createHostShell({
           status.runtimeReadiness as { state?: "missing" | "unauthenticated" | "incompatible" | "ready" | "unavailable"; observedAt?: string } | undefined,
           daemonStartedAt,
         );
-        const pendingCount = stateStore(agent).withInboxTransaction(() => stateStore(agent).readNdjson("inbox").filter(inboxRowWakesAgent).length);
+        const store = stateStore(agent);
+        const pendingCount = store.withInboxTransaction(() => {
+          const ledger = store.readJson<{ records?: Array<{ messageId?: unknown; status?: unknown }> }>("runtimeDeliveries", { records: [] });
+          const consumed = consumedDeliveryMessageIds(Array.isArray(ledger.records) ? ledger.records : []);
+          return store.readNdjson<Record<string, unknown>>("inbox")
+            .filter((row) => inboxRowIsUnconsumedWakingBacklog(row, consumed)).length;
+        });
         return { turns, runtimeReady, ...connectionState(status), pendingCount };
       };
       const initialProjection = readinessProjection();

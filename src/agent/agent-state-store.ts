@@ -153,7 +153,7 @@ interface InboxStateFile {
   version: 2;
   targets: Record<string, InboxTargetState>;
   messages: Record<string, { target: string; seq: number; kind?: string }>;
-  /** Pinned reminder anchors survive the bounded messages index. */
+  /** Pinned message targets that survive the bounded messages index. */
   delivery_anchors?: Record<string, { target: string }>;
   last_source?: InboxSourceState;
   turn_polled?: Array<{ target: string; message_id: string }>;
@@ -1204,7 +1204,7 @@ export class AgentStateStore {
   }
 
   /**
-   * Pin a message this Agent may write to outside the bounded message index: a fired reminder's
+   * Pin a message's target outside the bounded message index: a fired reminder's
    * user-facing anchor, a card someone interacted with, or a message the Agent sent. Past 4096
    * anchors the oldest are dropped, except those a reminder context still references.
    */
@@ -1331,7 +1331,9 @@ export class AgentStateStore {
       if (contexts.length) state.reminder_contexts = contexts;
       else delete state.reminder_contexts;
       delete state.last_reminder;
-      if (cleared.delivery_anchor && !contexts.some((reminder) => reminder.delivery_anchor === cleared.delivery_anchor)
+      // Only a comment anchor belongs to the reminder alone. An om_ anchor may also be a message this
+      // Agent sent or a pressed card, so it stays until the anchor cap evicts it.
+      if (cleared.delivery_anchor?.startsWith("doc_comment_") && !contexts.some((reminder) => reminder.delivery_anchor === cleared.delivery_anchor)
         && !this.hasPendingReminderDeliveryAnchor(cleared.delivery_anchor)) {
         delete state.delivery_anchors?.[cleared.delivery_anchor];
         if (state.delivery_anchors && Object.keys(state.delivery_anchors).length === 0) delete state.delivery_anchors;
@@ -1340,14 +1342,14 @@ export class AgentStateStore {
     });
   }
 
-  /** Expire all consumed reminder contexts and their temporary routing anchors at turn end. */
+  /** Expire all consumed reminder contexts and their temporary comment anchors at turn end. */
   clearCurrentReminders(): void {
     this.withInboxLock(this.file("inbox"), () => {
       const state = this.inboxState();
       const contexts = state.reminder_contexts ?? [];
       if (!contexts.length && !state.last_reminder) return;
       for (const context of contexts) {
-        if (context.delivery_anchor && !this.hasPendingReminderDeliveryAnchor(context.delivery_anchor)) {
+        if (context.delivery_anchor?.startsWith("doc_comment_") && !this.hasPendingReminderDeliveryAnchor(context.delivery_anchor)) {
           delete state.delivery_anchors?.[context.delivery_anchor];
         }
       }
