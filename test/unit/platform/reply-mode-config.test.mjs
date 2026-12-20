@@ -83,9 +83,9 @@ test("an Agent's own reply mode overrides the global one and survives a global c
 test("a per-session reply mode overrides the prompt builder default", () => {
   const builder = new ContextPromptBuilder({ replyMode: "card" });
   const input = { agentId: APP, runtime: "codex" };
-  assert.equal(builder.build(input).version, "larkin-standing-v50-card");
-  assert.equal(builder.build({ ...input, replyMode: "cli" }).version, "larkin-standing-v43");
-  assert.equal(new ContextPromptBuilder().build({ ...input, replyMode: "card" }).version, "larkin-standing-v50-card");
+  assert.equal(builder.build(input).version, "larkin-standing-v45-card");
+  assert.equal(builder.build({ ...input, replyMode: "cli" }).version, "larkin-standing-v38");
+  assert.equal(new ContextPromptBuilder().build({ ...input, replyMode: "card" }).version, "larkin-standing-v45-card");
 });
 
 test("both modes say once that the command maps are the common subset and point to --help", () => {
@@ -118,7 +118,7 @@ test("card prompt drops Feishu reply recipes but keeps the safety boundaries", (
 test("card prompt states once how to answer a group message that does not @ the Agent", () => {
   const card = new ContextPromptBuilder({ replyMode: "card" }).build({ agentId: APP, runtime: "codex" }).content;
   const rule = card.split("\n").find((line) => line.startsWith("Command replies:")) ?? "";
-  for (const fact of ['`mentions_you: false`', "reaches no one", "If you decide to answer", "`im +messages-reply`", "end the turn silently"]) {
+  for (const fact of ['`mentions_you: false`', "from a person or another bot", "reaches no one", "If you decide to answer", "`im +messages-reply`", "end the turn silently"]) {
     assert.ok(rule.includes(fact), `command-reply rule lost: ${fact}`);
   }
   // The official lark-im skill asks to confirm replies with the user; polled Inbox requests and their requested IM actions run directly.
@@ -208,7 +208,7 @@ test("a card interaction is answered by the card patch in both modes; a cli text
   const card = new ContextPromptBuilder({ replyMode: "card" }).build(input).content;
   const cli = new ContextPromptBuilder({ replyMode: "cli" }).build(input).content;
   for (const prompt of [card, cli]) {
-    assert.match(prompt, /already sees 收到，处理中 and a processing reaction on that card, so the updated card is your whole answer: handle the interaction, then patch that card/);
+    assert.match(prompt, /the card itself already acknowledges the press, so the updated card is your whole answer/);
   }
   const loop = "Every text you send about a request opens a loop; close it with a later Larkin message in the same conversation";
   const patch = "A card patch changes an earlier message and adds nothing new at the bottom of that conversation, so after a text, close the loop with a one-line reply even when the card already shows the result. final_answer alone is not delivery.";

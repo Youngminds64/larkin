@@ -64,7 +64,7 @@ const resetAgent = { agentId: resetAgentId, name: resetAgentId, runtime: "pi", m
   stateDir: path.join(root, "state", "agents", resetAgentId) };
 const resetHost = createHostShell({ env: { ...process.env, LARKIN_HOME: root, LARKIN_CONFIG_DIR: root,
   LARKIN_SERVER_ID: "server-control", LARKIN_AGENTS_CONFIG: JSON.stringify([resetAgent]), LARKIN_INBOUND_DROUGHT_SEC: "0" },
-  runtimeHost: resetRuntimeHost, eventSourceStartDelayMs: 60_000,
+  runtimeHost: resetRuntimeHost, eventSourceStartDelayMs: 60_000, redeliveryDelayMs: 60_000,
   managedCliForAgent: () => ({ command: { command: "/test/lark-cli", argsPrefix: [], version: "1.0.80" }, env: {} }),
   channelPackage: { createLarkChannel() { throw new Error("not started in control harness"); } }, logImpl: () => {} });
 if (recoveryWorkflow) {

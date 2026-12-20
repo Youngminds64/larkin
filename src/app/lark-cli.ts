@@ -575,15 +575,13 @@ async function spawnNativeTransparent(
 }
 
 /**
- * Bind a guarded IM write to the chat/thread it lands in, when Larkin knows it.
+ * Bind a guarded send, reply, or card update to the chat/thread it lands in, when Larkin knows it.
  *
- * `+messages-send` names its chat. A reply or card update names a message: when the
- * Agent's Inbox or write anchors know that message, its target drives the after-write
- * freshness notice and reminder audit. Otherwise the write still goes to Feishu, which
- * already decides whether the bot is in the chat, whether the message exists, and whether
- * the bot may update that card; Larkin does not repeat those checks, and passes Feishu's
- * refusal back unchanged. Only a non-Feishu ID (rem_, redeliver_, interaction_ records)
- * is refused locally, since Feishu would never see it as a message.
+ * `+messages-send` names its chat. A reply or card update names a message: when the Agent's Inbox
+ * or delivery anchors know that message, its target drives the after-write freshness notice and
+ * reminder audit. Any other `om_*` message goes straight to Feishu, which decides whether the bot
+ * may reply to or edit it; Larkin passes Feishu's refusal back unchanged. Non-Feishu IDs (rem_,
+ * redeliver_, interaction_) are refused locally.
  */
 function guardedTarget(
   decision: Extract<LarkCliCommandDecision, { kind: "guarded" }>,
@@ -600,13 +598,12 @@ function guardedTarget(
   }
   const messageId = policyFlagValue(argv, "--message-id");
   if (!messageId) throw new Error(`${decision.operation} 写入缺少 --message-id`);
-  const target = store.resolveInboxMessageTarget(messageId);
-  if (target) return feishuImTarget(target);
   if (!/^om_[A-Za-z0-9_-]+$/.test(messageId)) {
     throw new Error(`${decision.operation === "reply" ? "回复未发送" : `${decision.operation} 未执行`}：${messageId} 不是飞书消息 ID；`
       + "rem_、redeliver_、interaction_ 等是 Larkin 内部记录，请使用原始 om_ 消息 ID");
   }
-  return null;
+  const target = store.resolveInboxMessageTarget(messageId);
+  return target ? feishuImTarget(target) : null;
 }
 
 type RecallLedgerEntry = {
@@ -1279,13 +1276,10 @@ export function runLarkCli(
     const urgent = decision.operation === "urgent-app"
       ? resolveUrgentAppTarget(effectiveArgv, privateEnv, io, nativeDependencies)
       : null;
-    const boundTarget = recall?.target ?? urgent?.target ?? guardedTarget(decision, effectiveArgv, store);
-    const generation = freshnessGeneration(privateEnv);
-    if (!boundTarget) {
-      return runUnboundMessageWrite(decision, effectiveArgv, privateEnv, io, nativeDependencies);
-    }
-    const target = boundTarget;
+    const target = recall?.target ?? urgent?.target ?? guardedTarget(decision, effectiveArgv, store);
+    if (!target) return runUnboundWrite(decision, effectiveArgv, privateEnv, io, nativeDependencies);
     const targetKey = serializeFeishuImTarget(target);
+    const generation = freshnessGeneration(privateEnv);
     const seen = store.readFreshnessCursor<FeishuImCursor>(targetKey, generation);
     if (decision.operation === "recall") {
       const claim = claimRecall(store, recallMessageId!, targetKey);
@@ -1356,9 +1350,8 @@ export function runLarkCli(
       }
       io.stderr(`lark-cli: reminder delivery audit failed: ${error instanceof Error ? error.message : String(error)}\n`);
     }
-    // Record the target of a message this Agent sent, the same way an interacted card is
-    // pinned. It is not a permission (Feishu decides who may patch a card); it lets a later
-    // patch of that card keep its freshness notice and lets a reminder anchor on it.
+    // Remember where this Agent's own messages live so a later card update or reply keeps its
+    // freshness notice and reminder audit.
     if (committedWrite && writeMessage && (decision.operation === "send" || decision.operation === "reply")) {
       try { store.bindInboxDeliveryAnchor(writeMessage.message_id, deliveryTarget); }
       catch (error) { io.stderr(`lark-cli: sent message anchor failed: ${error instanceof Error ? error.message : String(error)}\n`); }
@@ -1374,13 +1367,13 @@ export function runLarkCli(
 }
 
 /**
- * A reply or card update to an om_ message Larkin has no target for: run the official
- * command as the bot and return Feishu's result unchanged. With no known chat/thread
- * there is no freshness cursor to compare, no reminder target to audit, and no anchor to
- * record, so those steps are skipped. Replies keep a provider idempotency key derived from
- * the message and the command, so a retry is deduplicated by Feishu.
+ * A reply or card update on an om_ message Larkin has no target for: run the official command as
+ * the bot and return Feishu's result unchanged. With no known chat/thread there is no freshness
+ * cursor to compare, no reminder target to audit, and no anchor to record, so those steps are
+ * skipped. Replies keep a provider idempotency key derived from the message and the command, so a
+ * retry is deduplicated by Feishu.
  */
-function runUnboundMessageWrite(
+function runUnboundWrite(
   decision: Extract<LarkCliCommandDecision, { kind: "guarded" }>,
   argv: readonly string[],
   env: Env,

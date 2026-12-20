@@ -32,7 +32,7 @@ const managedDefinition = {
     agent: { instruction: "Finish." }, reflex: { toast: "Accepted." }, result_schema: { properties: {}, required: [], additional_properties: false } } },
 };
 
-const trigger = (eventId, value, { messageId = CARD, operator = "ou_carro" } = {}) => ({
+const trigger = (eventId, value, { messageId = CARD, operator = "ou_tester" } = {}) => ({
   event_id: eventId,
   token: `c-${eventId}`,
   host: "im_message",
@@ -118,7 +118,7 @@ test("a card.action.trigger on an Agent-drawn card reaches its Inbox as the lark
     const callback = channel.registrations["card.action.trigger"];
 
     // 1. Ack: a fixed toast, no card, so nothing is redrawn; the Runtime is woken.
-    const value = { ruzai_action: "claim", issue: "42" };
+    const value = { action: "claim", issue: "42" };
     assert.deepEqual(await callback(trigger("evt_claim_1", value)), { toast: { type: "info", content: "收到，处理中" } });
     await waitFor(() => deliveries.length === 1, "Runtime wake");
     assert.equal(deliveries[0].agentId, AGENT_ID);
@@ -161,12 +161,14 @@ test("a card.action.trigger on an Agent-drawn card reaches its Inbox as the lark
     assert.equal(row.kind, "interaction");
     assert.equal(row.interaction_run_id, undefined);
     assert.deepEqual(row.event, {
-      type: "card.action.trigger", event_id: "evt_claim_1", timestamp: row.event.timestamp, operator_id: "ou_carro",
+      type: "card.action.trigger", event_id: "evt_claim_1", timestamp: row.event.timestamp, operator_id: "ou_tester",
       message_id: CARD, chat_id: CHAT, host: "im_message", token: "c-evt_claim_1",
       action_tag: "button", action_value: JSON.stringify(value), card_content: drawnCard,
     });
 
-    // 5. The Agent updates that card in place through the guarded official command.
+    // 5. The press bound the card to its chat, so when the Agent updates it in place through the
+    //    guarded official command, that chat is then checked for newer messages.
+    assert.equal(store.resolveInboxMessageTarget(CARD), `chat:${CHAT}`);
     const calls = [];
     const spawn = (_command, args) => {
       calls.push(args);
@@ -179,8 +181,11 @@ test("a card.action.trigger on an Agent-drawn card reaches its Inbox as the lark
       io: patch.io, spawn, stateStore: store,
       nativeCommand: { command: process.execPath, argsPrefix: ["/fixed/@larksuite/cli/scripts/run.js"], version: "1.0.100" },
     }), 0, patch.output.stderr);
-    const native = calls.find((args) => args.includes("patch"));
+    assert.equal(calls.length, 2);
+    const [native, probe] = calls;
     assert.deepEqual(native.slice(1), ["im", "messages", "patch", "--message-id", CARD, "--data", data, "--as", "bot"]);
+    assert.deepEqual(probe.slice(1, 4), ["api", "GET", "/open-apis/im/v1/messages"]);
+    assert.ok(probe.some((arg) => String(arg).includes(CHAT)), "the freshness probe reads the card's own chat");
 
     // 6. When the turn that handled the press ends, the reaction is removed, as for a message.
     for (const listener of subscribers) listener({ type: "activity", agentId: AGENT_ID, activity: "working" });

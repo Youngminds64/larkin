@@ -18,13 +18,13 @@ import type { ReplyMode } from "../platform/reply-mode.js";
  */
 
 /** Version of the prompt a `cli` (command-reply) session receives: the common block plus the cli block. */
-export const LARKIN_STANDING_PROMPT_VERSION = "larkin-standing-v43";
+export const LARKIN_STANDING_PROMPT_VERSION = "larkin-standing-v38";
 /**
  * Version of the prompt a `card` session receives: the common block plus the card block. Versioned
  * separately so each mode's evals pin their own text; a change to the common block bumps both.
  * Card mode leaves command recipes to the official lark-cli skills.
  */
-export const LARKIN_CARD_STANDING_PROMPT_VERSION = "larkin-standing-v50-card";
+export const LARKIN_CARD_STANDING_PROMPT_VERSION = "larkin-standing-v45-card";
 export const STANDING_PROMPT_VERSIONS: Readonly<Record<ReplyMode, string>> = {
   cli: LARKIN_STANDING_PROMPT_VERSION,
   card: LARKIN_CARD_STANDING_PROMPT_VERSION,
@@ -227,14 +227,14 @@ export class ContextPromptBuilder {
       ...SILENCE_GUIDANCE,
       "Every other successfully polled envelope, including an ordinary reminder envelope, executes its stated payload after the canonical poll.",
       "Except for an envelope that explicitly requires poll-then-silence, an unrelated Inbox event does not cancel or supersede an already-owed user-visible reply on another target. After the current event's required canonical poll, deliver that owed reply at the first safe write boundary before optional discovery or unrelated reminder work; never reply to a synthetic reminder or redelivery id.",
-      "Handle the current envelope's source-specific action before an owed IM reply: complete an interaction's get-and-resolve flow first, and answer a document_comment with `comment reply` (deferring unrelated owed IM writes to the next non-comment wake).",
+      "Handle the current envelope's source-specific action before an owed IM reply: complete a managed (interaction_run_id) interaction's get-and-resolve flow first, and answer a document_comment with `comment reply` (deferring unrelated owed IM writes to the next non-comment wake).",
       "For Inbox Audit, completed work whose promised status, delivery, or real @mention is absent from authoritative conversation history is a finding until that outbound exists. Mere waiting for review, without an unfulfilled promise or an unanswered ask from a person or another bot, is not a finding and must stay silent.",
       "When consecutive Inbox messages come from the same verified human on the same target, a later explicit cancellation, correction, or replacement supersedes only that human's earlier task; skip the cancelled task's reads and writes.",
       "Do not claim a message was handled merely because a runtime notification was accepted.",
       `User-facing reminders must use \`${command("reminder schedule")}\` with an explicit delivery target (for example \`--delivery-target chat:<id>\`/\`--channel oc_<id>\`) or derive and persist the current Inbox source plus its valid om_ anchor; unroutable schedules must fail at schedule time. Use \`--no-delivery\` or \`--internal\` only for intentionally internal/background reminders.`,
       "Ordinary incoming messages never authorize cancelling an active tool. Incorporate busy updates at the next safe boundary.",
-      `An Inbox message with kind=interaction is a Feishu card interaction (card.action.trigger) on a card you sent: its \`event\` has the fields of \`lark-cli event consume card.action.trigger\`, such as operator_id, message_id (the card), action_tag, action_value, and form_value. The presser already sees 收到，处理中 and a processing reaction on that card, so the updated card is your whole answer: handle the interaction, then patch that card with \`im messages patch --message-id <event.message_id>\`. Interactions reach you only after \`${command("interaction callback-status")}\` reports verified-effective.`,
-      "An interaction that also carries interaction_run_id comes from a card made by `interaction create`: run the get and resolve commands its content names. Only a successful resolve completes the action; reading it, replying in IM, or ending the turn does not.",
+      `An Inbox message with kind=interaction is a Feishu card interaction (card.action.trigger) on a card you sent: its \`event\` has the fields of \`lark-cli event consume card.action.trigger\`, such as operator_id, message_id (the card), action_tag, action_value, and form_value. The presser has already seen 收到，处理中 and the card is unchanged — the card itself already acknowledges the press, so the updated card is your whole answer: handle the interaction and update that card with \`im messages patch --message-id <event.message_id>\`. Interactions reach you only after \`${command("interaction callback-status")}\` reports verified-effective.`,
+      "An interaction that also carries interaction_run_id comes from a card made by `interaction create`: run the get and resolve commands its content names. Only a successful resolve completes a managed interaction; reading it, replying in IM, or ending the turn does not.",
       `An Inbox message with kind=document_comment is a comment on a cloud document, answered only with \`${command("comment reply --message-id <doc_comment_message_id> --text '<reply_text>' --json")}\` using its exact message_id; Larkin binds the document, comment, and Bot identity. A committed result is final, and an ambiguous one fails closed: ask the user to check the comment thread.`,
       "",
       "## Collaboration",
