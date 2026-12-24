@@ -11,7 +11,7 @@ import { createOrcaRuntimeAdapter } from "../../../dist/runtime/orca-runtime.mjs
 // Real RuntimeHost + real Agent state store + the Orca adapter. Only `orca` itself is
 // faked (agent send/wait/list and the bot folder); the Inbox poll that consumes a
 // delivery is the same store call `larkin inbox poll` makes in production.
-const CHAT = "7cbcf494-6627-4b7a-9637-04a35f5a0ada";
+const CHAT = "00000000-1111-4222-8333-444444444444";
 
 async function waitFor(predicate, label, timeoutMs = 5_000) {
   const deadline = Date.now() + timeoutMs;
@@ -28,10 +28,10 @@ function setup() {
   const store = createAgentStateStore(root, agentId, {
     inspectProcess: (pid) => ({ ok: true, dead: false, startToken: `test-${pid}` }),
   });
-  const botDir = path.join(root, "orca-bots", "youngman");
+  const botDir = path.join(root, "orca-bots", "helperbot");
   fs.mkdirSync(botDir, { recursive: true });
-  fs.writeFileSync(path.join(botDir, "bot.json"), JSON.stringify({ id: "bot-1", name: "YoungMan" }));
-  fs.writeFileSync(path.join(botDir, "SOUL.md"), "# YoungMan\n\nOwner text.\n");
+  fs.writeFileSync(path.join(botDir, "bot.json"), JSON.stringify({ id: "bot-1", name: "HelperBot" }));
+  fs.writeFileSync(path.join(botDir, "SOUL.md"), "# HelperBot\n\nOwner text.\n");
   const sends = [];
   const waits = [];
   const events = [];
@@ -39,7 +39,7 @@ function setup() {
   const reply = (result) => ({ status: 0, stdout: JSON.stringify({ ok: true, result }), stderr: "" });
   const adapter = createOrcaRuntimeAdapter({
     botsRoot: path.join(root, "orca-bots"),
-    loadBinding: () => ({ bot: "YoungMan", chat: CHAT }),
+    loadBinding: () => ({ bot: "HelperBot", chat: CHAT }),
     runOrca: async (command, args) => {
       if (args[1] === "send") {
         seq += 1;
@@ -104,7 +104,7 @@ test("a wake opens one turn, busy input steers it with --now, and the turn ends 
     assert.deepEqual(h.store.readJson("runtimeDeliveries", { records: [] }).records.map((record) => record.status), ["consumed", "consumed"]);
     assert.doesNotMatch(JSON.stringify(h.sends), /PRIVATE/, "Feishu message text never goes to Orca");
     const soul = fs.readFileSync(path.join(h.botDir, "SOUL.md"), "utf8");
-    assert.ok(soul.startsWith("# YoungMan\n\nOwner text.\n\n<!-- larkin:begin "));
+    assert.ok(soul.startsWith("# HelperBot\n\nOwner text.\n\n<!-- larkin:begin "));
     assert.match(soul, /run every `larkin` command below as `LARKIN_AGENT_ID=cli_orcaHostA1 larkin …`/);
     const standing = new ContextPromptBuilder().build({ agentId: h.agentId, name: h.agentId, runtime: "orca" }).content.trim();
     assert.ok(soul.includes(`${standing}\n<!-- larkin:end -->`), "the Host's standing prompt is written verbatim");

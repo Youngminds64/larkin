@@ -49,11 +49,16 @@ export const ORCA_CAPABILITIES: RuntimeCapabilities = {
 };
 
 const COMMAND_TIMEOUT_MS = 15_000;
+const MODEL_DISCOVERY_TIMEOUT_MS = 30_000;
 const WAIT_SECONDS = 120;
 const RETRY_DELAY_MS = 5_000;
 const MAX_OUTPUT = 4 * 1024 * 1024;
 const SOUL_BEGIN = /<!-- larkin:begin (\S+) (\S+) -->/g;
 const SOUL_END = "<!-- larkin:end -->";
+const ORCA_AGENT_ID = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
+const ORCA_MODEL_ID = /^[A-Za-z0-9][A-Za-z0-9._:/\[\]=,@+-]{0,191}$/;
+const ORCA_EFFORT_ID = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
+const ORCA_CHAT_ID = /^[A-Za-z0-9][A-Za-z0-9_-]{7,127}$/;
 
 export interface OrcaCommandResult { status: number | null; stdout: string; stderr: string }
 export type OrcaCommandRunner = (command: string, args: readonly string[],
@@ -61,6 +66,48 @@ export type OrcaCommandRunner = (command: string, args: readonly string[],
 
 /** The Agent's stored `orca` binding: the bot (its SOUL.md) and the chat Larkin drives. */
 export interface OrcaBinding { bot: string; chat: string }
+
+export interface OrcaBotChatSummary {
+  id: string;
+  title: string;
+  home: boolean;
+  closed: boolean;
+}
+
+export interface OrcaBotSummary {
+  id: string;
+  name: string;
+  agent: string;
+  model: string | null;
+  effort: string | null;
+  /** False when Orca did not report launch/model/effort (e.g. `orca bot list`), so callers must not treat null as explicit "default". */
+  settingsKnown?: boolean;
+  paused: boolean;
+  hasHomeChat: boolean;
+  chatCount: number;
+  chats: OrcaBotChatSummary[];
+}
+
+export interface OrcaInstalledAgent {
+  id: string;
+  name: string;
+  isDefault: boolean;
+}
+
+export interface OrcaAgentModelOption {
+  id: string;
+  label: string;
+  isDefault?: boolean;
+  supportedReasoningEfforts?: string[];
+  defaultReasoningEffort?: string;
+}
+
+export interface OrcaBotSettingsUpdate {
+  bot: string;
+  agent?: string;
+  model?: string;
+  effort?: string;
+}
 
 export interface OrcaRuntimeDependencies {
   env?: NodeJS.ProcessEnv;
@@ -84,16 +131,100 @@ const defaultRunOrca: OrcaCommandRunner = (command, args, options) => new Promis
   child.once("close", (code) => { clearTimeout(timer); resolve({ status: code, stdout, stderr }); });
 });
 
-/** Parse an `orca … --json` envelope; failed commands still print `{ ok: false, error: { code } }`. */
-function envelope(result: OrcaCommandResult): { ok: boolean; result: Record<string, unknown>; error: string } {
+/** Parse an `orca … --json` envelope; failed commands still print `{ ok: false, error: { code, message } }`. */
+function envelope(result: OrcaCommandResult): { ok: boolean; result: Record<string, unknown>; error: string; errorMessage: string | null } {
   try {
-    const parsed = JSON.parse(result.stdout) as { ok?: unknown; result?: unknown; error?: { code?: unknown } };
+    const parsed = JSON.parse(result.stdout) as { ok?: unknown; result?: unknown; error?: { code?: unknown; message?: unknown } };
     const ok = parsed.ok === true && Boolean(parsed.result) && typeof parsed.result === "object";
-    return { ok, result: ok ? parsed.result as Record<string, unknown> : {},
-      error: typeof parsed.error?.code === "string" ? parsed.error.code : `exit ${result.status ?? "signal"}` };
+    const errorMessage = typeof parsed.error?.message === "string" && parsed.error.message.trim()
+      ? parsed.error.message.trim()
+      : null;
+    return {
+      ok,
+      result: ok ? parsed.result as Record<string, unknown> : {},
+      error: typeof parsed.error?.code === "string" ? parsed.error.code : `exit ${result.status ?? "signal"}`,
+      errorMessage,
+    };
   } catch {
-    return { ok: false, result: {}, error: `exit ${result.status ?? "signal"}: ${result.stderr.replace(/\s+/g, " ").trim().slice(0, 200)}` };
+    return {
+      ok: false,
+      result: {},
+      error: `exit ${result.status ?? "signal"}: ${result.stderr.replace(/\s+/g, " ").trim().slice(0, 200)}`,
+      errorMessage: null,
+    };
   }
+}
+
+function asRecord(value: unknown): Record<string, unknown> {
+  return value && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : {};
+}
+
+function nonDefaultString(value: unknown): string | null {
+  if (typeof value !== "string") return null;
+  const trimmed = value.trim();
+  return trimmed && trimmed !== "default" ? trimmed : null;
+}
+
+export function assertValidOrcaBotName(bot: unknown): string {
+  if (typeof bot !== "string" || !bot.trim() || bot.length > 128 || /[\u0000-\u001f\u007f]/.test(bot) || bot.startsWith("-")) {
+    throw new Error("Orca bot 名格式无效（应为 1–128 个字符的单行名称且不能以 - 开头）");
+  }
+  return bot;
+}
+
+export function assertValidOrcaAgentId(agent: unknown): string {
+  if (typeof agent !== "string" || !ORCA_AGENT_ID.test(agent)) {
+    throw new Error(`Orca 智能体 ID 格式无效：${String(agent ?? "")}`);
+  }
+  return agent;
+}
+
+export function assertValidOrcaModelId(model: unknown): string {
+  if (typeof model !== "string" || (model !== "default" && !ORCA_MODEL_ID.test(model))) {
+    throw new Error(`Orca 模型 ID 格式无效：${String(model ?? "")}`);
+  }
+  return model;
+}
+
+export function assertValidOrcaEffort(effort: unknown): string {
+  if (typeof effort !== "string" || (effort !== "default" && !ORCA_EFFORT_ID.test(effort))) {
+    throw new Error(`Orca 思考档位格式无效：${String(effort ?? "")}`);
+  }
+  return effort;
+}
+
+function parseOrcaBotEntry(entry: Record<string, unknown>, chats: OrcaBotChatSummary[] = [], settingsKnown?: boolean): OrcaBotSummary | null {
+  const name = typeof entry.name === "string" ? entry.name.trim() : "";
+  if (!name) return null;
+  const launch = asRecord(entry.launch);
+  const launchOptions = asRecord(launch.options);
+  const chatsMeta = asRecord(entry.chats);
+  const openChats = chats.filter((chat) => !chat.closed).sort((left, right) => Number(right.home) - Number(left.home));
+  const model = nonDefaultString(entry.model) ?? nonDefaultString(launch.model);
+  const effort = nonDefaultString(entry.effort)
+    ?? nonDefaultString(entry.reasoningEffort)
+    ?? nonDefaultString(launch.effort)
+    ?? nonDefaultString(launch.reasoningEffort)
+    ?? nonDefaultString(launchOptions.effort)
+    ?? nonDefaultString(launchOptions.reasoningEffort);
+  const inferredKnown = settingsKnown ?? (
+    Object.hasOwn(entry, "launch")
+    || Object.hasOwn(entry, "model")
+    || Object.hasOwn(entry, "effort")
+    || Object.hasOwn(entry, "reasoningEffort")
+  );
+  return {
+    id: typeof entry.id === "string" ? entry.id : name,
+    name: entry.name as string,
+    agent: typeof entry.agent === "string" ? entry.agent : "",
+    model,
+    effort,
+    settingsKnown: inferredKnown,
+    paused: entry.paused === true,
+    hasHomeChat: openChats.some((chat) => chat.home) || chatsMeta.home === true,
+    chatCount: openChats.length || (typeof chatsMeta.count === "number" ? chatsMeta.count : 0),
+    chats: openChats,
+  };
 }
 
 /** The chat's entry in `orca agent list --json`; null when Orca does not know it. */
@@ -110,11 +241,197 @@ export async function probeOrcaRuntime(input: { command: string; env: NodeJS.Pro
 }
 
 /** A bot's chats from `orca bot chats --bot <name> --json`, for binding. */
-export async function listOrcaBotChats(input: { command: string; env: NodeJS.ProcessEnv; bot: string; runOrca?: OrcaCommandRunner }): Promise<Array<{ id: string; home: boolean; closed: boolean }>> {
-  const listed = envelope(await (input.runOrca ?? defaultRunOrca)(input.command, ["bot", "chats", "--bot", input.bot, "--json"], { env: input.env, timeoutMs: COMMAND_TIMEOUT_MS }));
-  if (!listed.ok || !Array.isArray(listed.result.chats)) throw new Error(`orca bot chats failed (${listed.error})`);
+export async function listOrcaBotChats(input: { command: string; env: NodeJS.ProcessEnv; bot: string; runOrca?: OrcaCommandRunner }): Promise<OrcaBotChatSummary[]> {
+  const bot = assertValidOrcaBotName(input.bot);
+  const listed = envelope(await (input.runOrca ?? defaultRunOrca)(input.command, ["bot", "chats", "--bot", bot, "--json"], { env: input.env, timeoutMs: COMMAND_TIMEOUT_MS }));
+  if (!listed.ok || !Array.isArray(listed.result.chats)) {
+    throw new Error(`orca bot chats failed (${listed.errorMessage || listed.error})`);
+  }
   return (listed.result.chats as Array<Record<string, unknown>>).flatMap((chat) =>
-    typeof chat?.id === "string" ? [{ id: chat.id, home: chat.home === true, closed: chat.closed === true }] : []);
+    typeof chat?.id === "string"
+      ? [{
+        id: chat.id,
+        title: typeof chat.title === "string" ? chat.title : "",
+        home: chat.home === true,
+        closed: chat.closed === true,
+      }]
+      : []);
+}
+
+/** Resolve the open chat (default Home chat, or requested chat ID) to bind for a local Orca bot. */
+export async function resolveOrcaBotChatForBinding(input: {
+  command: string;
+  env: NodeJS.ProcessEnv;
+  bot: string;
+  chat?: string;
+  runOrca?: OrcaCommandRunner;
+}): Promise<OrcaBotChatSummary> {
+  const bot = assertValidOrcaBotName(input.bot);
+  const wanted = input.chat ? input.chat.trim().replace(/^orca_session_id:/, "") : undefined;
+  if (wanted !== undefined && !ORCA_CHAT_ID.test(wanted)) {
+    throw new Error("Orca 对话 ID 格式无效（应为 orca bot chats 列出的对话 id）");
+  }
+  let chats: OrcaBotChatSummary[];
+  try {
+    chats = await listOrcaBotChats({ command: input.command, env: input.env, bot, runOrca: input.runOrca });
+  } catch (error) {
+    throw new Error(`无法读取 Orca bot ${bot} 的对话（确认 bot 名与 orca bot list 一致、Orca 已打开）：${error instanceof Error ? error.message : String(error)}`);
+  }
+  const matched = chats.find((candidate) => !candidate.closed && (wanted ? candidate.id === wanted : candidate.home));
+  if (!matched) {
+    throw new Error(wanted
+      ? `bot ${bot} 没有打开的对话 ${wanted}；用 orca bot chats --bot "${bot}" 查看`
+      : `bot ${bot} 没有打开的 Home 对话；请先在 Orca 中打开该 Bot 的对话或指定对话 ID`);
+  }
+  return matched;
+}
+
+/** List local Orca bots via `orca bot list --json` (excluding paired remote-server bots) and optionally their open chats. */
+export async function listOrcaBots(input: {
+  command: string;
+  env: NodeJS.ProcessEnv;
+  runOrca?: OrcaCommandRunner;
+  includeChats?: boolean;
+}): Promise<OrcaBotSummary[]> {
+  const run = input.runOrca ?? defaultRunOrca;
+  const listed = envelope(await run(input.command, ["bot", "list", "--json"], { env: input.env, timeoutMs: COMMAND_TIMEOUT_MS }));
+  if (!listed.ok || !Array.isArray(listed.result.bots)) {
+    throw new Error(`orca bot list failed (${listed.errorMessage || listed.error})`);
+  }
+  const localEntries = (listed.result.bots as Array<Record<string, unknown>>)
+    .filter((entry) => entry && typeof entry === "object" && !entry.server && typeof entry.name === "string" && entry.name.trim());
+  const includeChats = input.includeChats !== false;
+  const resolved = await Promise.all(localEntries.map(async (entry) => {
+    const botName = entry.name as string;
+    let chats: OrcaBotChatSummary[] = [];
+    if (includeChats && !botName.startsWith("-")) {
+      try {
+        chats = await listOrcaBotChats({ command: input.command, env: input.env, bot: botName, runOrca: run });
+      } catch {
+        chats = [];
+      }
+    }
+    return parseOrcaBotEntry(entry, chats);
+  }));
+  return resolved.filter((item): item is OrcaBotSummary => item !== null);
+}
+
+/** List installed agent IDs known to local Orca via `orca agent installed --json`. */
+export async function listOrcaInstalledAgents(input: {
+  command: string;
+  env: NodeJS.ProcessEnv;
+  runOrca?: OrcaCommandRunner;
+}): Promise<OrcaInstalledAgent[]> {
+  const listed = envelope(await (input.runOrca ?? defaultRunOrca)(input.command, ["agent", "installed", "--json"], { env: input.env, timeoutMs: COMMAND_TIMEOUT_MS }));
+  if (!listed.ok || !Array.isArray(listed.result.agents)) {
+    throw new Error(`orca agent installed failed (${listed.errorMessage || listed.error})`);
+  }
+  const seen = new Set<string>();
+  const agents: OrcaInstalledAgent[] = [];
+  for (const raw of listed.result.agents as Array<Record<string, unknown>>) {
+    const id = typeof raw?.id === "string" ? raw.id.trim() : "";
+    if (!id || !ORCA_AGENT_ID.test(id) || seen.has(id)) continue;
+    seen.add(id);
+    const name = typeof raw.name === "string" && raw.name.trim() ? raw.name.trim() : id;
+    agents.push({ id, name, isDefault: raw.default === true });
+  }
+  return agents;
+}
+
+/** List provider models and reasoning efforts for a specific Orca agent via `orca agent models --agent <agent> --json`. */
+export async function listOrcaAgentModels(input: {
+  command: string;
+  env: NodeJS.ProcessEnv;
+  agent: string;
+  runOrca?: OrcaCommandRunner;
+}): Promise<{ agent: string; origin: string | null; models: OrcaAgentModelOption[] }> {
+  const agent = assertValidOrcaAgentId(input.agent);
+  const listed = envelope(await (input.runOrca ?? defaultRunOrca)(
+    input.command,
+    ["agent", "models", "--agent", agent, "--json"],
+    { env: input.env, timeoutMs: MODEL_DISCOVERY_TIMEOUT_MS },
+  ));
+  if (!listed.ok) {
+    throw new Error(`orca agent models failed (${listed.errorMessage || listed.error})`);
+  }
+  const rawModels = Array.isArray(listed.result.models) ? listed.result.models as Array<Record<string, unknown>> : [];
+  const parsedModels: OrcaAgentModelOption[] = [];
+  const seenIds = new Set<string>();
+  for (const raw of rawModels) {
+    const id = typeof raw?.id === "string" ? raw.id.trim() : "";
+    if (!id || id === "default" || !ORCA_MODEL_ID.test(id) || seenIds.has(id)) continue;
+    seenIds.add(id);
+    const label = typeof raw.label === "string" && raw.label.trim() ? raw.label.trim() : id;
+    const rawEfforts = Array.isArray(raw.efforts) ? raw.efforts : [];
+    const efforts: string[] = [];
+    for (const item of rawEfforts) {
+      const value = typeof item === "string"
+        ? item.trim()
+        : typeof (item as Record<string, unknown> | null)?.value === "string"
+          ? String((item as Record<string, unknown>).value).trim()
+          : "";
+      if (value && ORCA_EFFORT_ID.test(value) && !efforts.includes(value)) efforts.push(value);
+    }
+    const defaultEffort = nonDefaultString(raw.defaultEffort) ?? nonDefaultString(raw.declaredDefaultEffort) ?? undefined;
+    parsedModels.push({
+      id,
+      label,
+      isDefault: raw.isDefault === true,
+      ...(efforts.length ? { supportedReasoningEfforts: efforts } : {}),
+      ...(defaultEffort ? { defaultReasoningEffort: defaultEffort } : {}),
+    });
+  }
+  const defaultEntry = parsedModels.find((item) => item.isDefault) ?? parsedModels[0];
+  const models: OrcaAgentModelOption[] = [
+    {
+      id: "default",
+      label: defaultEntry ? `default: ${defaultEntry.label}` : "default · 跟随 Orca 默认",
+      isDefault: true,
+      ...(defaultEntry?.supportedReasoningEfforts?.length ? { supportedReasoningEfforts: defaultEntry.supportedReasoningEfforts } : {}),
+      ...(defaultEntry?.defaultReasoningEffort ? { defaultReasoningEffort: defaultEntry.defaultReasoningEffort } : {}),
+    },
+    ...parsedModels,
+  ];
+  return {
+    agent: typeof listed.result.agent === "string" && listed.result.agent.trim() ? listed.result.agent.trim() : agent,
+    origin: typeof listed.result.origin === "string" ? listed.result.origin : null,
+    models,
+  };
+}
+
+/** Pass through bot agent/model/effort changes directly to `orca bot set` without duplicating them in Larkin config. */
+export async function updateOrcaBotSettings(input: {
+  command: string;
+  env: NodeJS.ProcessEnv;
+  settings: OrcaBotSettingsUpdate;
+  runOrca?: OrcaCommandRunner;
+}): Promise<OrcaBotSummary> {
+  const bot = assertValidOrcaBotName(input.settings.bot);
+  const agent = input.settings.agent !== undefined ? assertValidOrcaAgentId(input.settings.agent) : undefined;
+  const model = input.settings.model !== undefined ? assertValidOrcaModelId(input.settings.model) : undefined;
+  const effort = input.settings.effort !== undefined ? assertValidOrcaEffort(input.settings.effort) : undefined;
+  if (agent === undefined && model === undefined && effort === undefined) {
+    throw new Error("至少需要修改 Orca Bot 的智能体、模型或思考档位之一");
+  }
+  const args = ["bot", "set", "--bot", bot];
+  if (agent !== undefined) args.push("--agent", agent);
+  if (model !== undefined) args.push("--model", model);
+  if (effort !== undefined) args.push("--effort", effort);
+  args.push("--json");
+  const updated = envelope(await (input.runOrca ?? defaultRunOrca)(input.command, args, { env: input.env, timeoutMs: MODEL_DISCOVERY_TIMEOUT_MS }));
+  if (!updated.ok) {
+    throw new Error(`更新 Orca Bot 设置失败：${updated.errorMessage || updated.error}`);
+  }
+  const botEntry = asRecord(updated.result.bot);
+  const hasReturnedBot = Object.keys(botEntry).length > 0;
+  const parsed = parseOrcaBotEntry(hasReturnedBot ? botEntry : {
+    name: bot,
+    agent: agent ?? "",
+    ...(model !== undefined ? { model } : {}),
+    ...(effort !== undefined ? { effort } : {}),
+  }, [], hasReturnedBot ? true : false);
+  if (!parsed) throw new Error("更新 Orca Bot 设置失败：Orca 返回的 bot 数据无效");
+  return parsed;
 }
 
 /** Find the bot's folder by the `name` (or `id`) in its `bot.json`; exactly one match is required. */
