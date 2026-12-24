@@ -61,6 +61,8 @@ export interface DeliveryRecord {
   target?: string;
   /** Whether this delivery may participate in per-target notification coalescing and debounce. */
   coalesceable?: boolean;
+  /** Same-target coalesceable message IDs already active when this leader was last submitted. */
+  coalescedBatchMessageIds?: string[];
   wakeReason?: string;
   reason?: string; retryable?: boolean; errorCategory?: string;
   /** Bounded retries caused specifically by a Runtime turn ending before Inbox consumption. */
@@ -855,6 +857,17 @@ export function createRuntimeHost(options: {
     if (wakeReason) record.wakeReason = wakeReason;
     else delete record.wakeReason;
     const count = computeNoticeCount(agent, record, target);
+    if (isCoalesceableRecord(record)) {
+      const covered = new Set<string>([record.messageId]);
+      for (const candidate of agent.records.values()) {
+        if (isActiveDelivery(candidate.status) && isCoalesceableRecord(candidate) && candidate.target === target) {
+          covered.add(candidate.messageId);
+        }
+      }
+      record.coalescedBatchMessageIds = [...covered];
+    } else {
+      delete record.coalescedBatchMessageIds;
+    }
     record.input = {
       inputId,
       deliveryId: record.deliveryId,
@@ -1003,7 +1016,7 @@ export function createRuntimeHost(options: {
     const store = agent.stateStore;
     if (!store?.readNdjson) {
       reconcileExternalConsumption(agent);
-      const exhaustedTargets = new Map<string, string>();
+      const exhaustedBatches: Array<{ target: string; reason: string; messageIds: ReadonlySet<string> }> = [];
       for (const record of agent.records.values()) {
         if (record.status !== "accepted") continue;
         const attempts = record.turnEndRetryAttempts ?? 0;
@@ -1012,9 +1025,12 @@ export function createRuntimeHost(options: {
           record.reason = reason;
           record.retryable = false;
           const terminal = setRecord(agent, record, "error");
-          if (isCoalesceableRecord(terminal) && terminal.target) {
-            exhaustedTargets.set(terminal.target, reason);
-            clearCoalesceWindow(agent, terminal.target);
+          if (isCoalesceableRecord(terminal) && terminal.target && Array.isArray(terminal.coalescedBatchMessageIds)) {
+            exhaustedBatches.push({
+              target: terminal.target,
+              reason,
+              messageIds: new Set(terminal.coalescedBatchMessageIds),
+            });
           }
           emit({ type: "delivery", agentId: agent.config.agentId, deliveryId: terminal.deliveryId,
             messageId: terminal.messageId, status: "error", reason: terminal.reason });
@@ -1031,16 +1047,21 @@ export function createRuntimeHost(options: {
         emit({ type: "delivery", agentId: agent.config.agentId, deliveryId: deferred.deliveryId,
           messageId: deferred.messageId, status: "deferred", reason: TURN_END_RETRY_REASON });
       }
-      if (exhaustedTargets.size > 0) {
+      if (exhaustedBatches.length > 0) {
         for (const record of agent.records.values()) {
           if (record.status !== "pending" || !isCoalesceableRecord(record) || !record.target) continue;
-          const reason = exhaustedTargets.get(record.target);
-          if (!reason) continue;
-          record.reason = reason;
+          const matched = exhaustedBatches.find((batch) => batch.target === record.target && batch.messageIds.has(record.messageId));
+          if (!matched) continue;
+          record.reason = matched.reason;
           record.retryable = false;
           const terminal = setRecord(agent, record, "error");
           emit({ type: "delivery", agentId: agent.config.agentId, deliveryId: terminal.deliveryId,
             messageId: terminal.messageId, status: "error", reason: terminal.reason });
+        }
+        for (const { target } of exhaustedBatches) {
+          const hasRemainingActive = [...agent.records.values()].some((candidate) =>
+            isActiveDelivery(candidate.status) && isCoalesceableRecord(candidate) && candidate.target === target);
+          if (!hasRemainingActive) clearCoalesceWindow(agent, target);
         }
       }
       schedulePendingRetry(agent);
@@ -1049,7 +1070,7 @@ export function createRuntimeHost(options: {
     const consumed: DeliveryRecord[] = [];
     const deferred: DeliveryRecord[] = [];
     const exhausted: DeliveryRecord[] = [];
-    const exhaustedTargets = new Map<string, string>();
+    const exhaustedBatches: Array<{ target: string; reason: string; messageIds: ReadonlySet<string> }> = [];
     try {
       store.withInboxTransaction(() => {
         const inboxIds = new Set(store.readNdjson!<Record<string, unknown>>("inbox").flatMap((row) =>
@@ -1076,8 +1097,17 @@ export function createRuntimeHost(options: {
             const terminal: DeliveryRecord = { ...candidate, status: "error", updatedAt: now(),
               reason,
               retryable: false };
-            if (isCoalesceableRecord(terminal) && terminal.target) {
-              exhaustedTargets.set(terminal.target, reason);
+            const batchIds = Array.isArray(candidate.coalescedBatchMessageIds)
+              ? candidate.coalescedBatchMessageIds
+              : Array.isArray(current.coalescedBatchMessageIds)
+                ? current.coalescedBatchMessageIds
+                : null;
+            if (isCoalesceableRecord(terminal) && terminal.target && batchIds) {
+              exhaustedBatches.push({
+                target: terminal.target,
+                reason,
+                messageIds: new Set(batchIds),
+              });
             }
             changed = true;
             pendingUpdates.push(terminal);
@@ -1103,18 +1133,18 @@ export function createRuntimeHost(options: {
           pendingUpdates.push(next);
           return next;
         });
-        if (exhaustedTargets.size > 0) {
+        if (exhaustedBatches.length > 0) {
           records = records.map((candidate) => {
             const current = agent.records.get(candidate.deliveryId);
             if (!current || candidate.status !== "pending" || current.status !== "pending") return candidate;
             if (!inboxIds.has(candidate.messageId) || !isCoalesceableRecord(candidate) || !candidate.target) return candidate;
-            const reason = exhaustedTargets.get(candidate.target);
-            if (!reason) return candidate;
+            const matched = exhaustedBatches.find((batch) => batch.target === candidate.target && batch.messageIds.has(candidate.messageId));
+            if (!matched) return candidate;
             const terminal: DeliveryRecord = {
               ...candidate,
               status: "error",
               updatedAt: now(),
-              reason,
+              reason: matched.reason,
               retryable: false,
             };
             changed = true;
@@ -1135,7 +1165,11 @@ export function createRuntimeHost(options: {
       log("turn-end Inbox reconciliation failed", String(error));
       return;
     }
-    for (const target of exhaustedTargets.keys()) clearCoalesceWindow(agent, target);
+    for (const { target } of exhaustedBatches) {
+      const hasRemainingActive = [...agent.records.values()].some((candidate) =>
+        isActiveDelivery(candidate.status) && isCoalesceableRecord(candidate) && candidate.target === target);
+      if (!hasRemainingActive) clearCoalesceWindow(agent, target);
+    }
     emitConsumed(agent, consumed);
     for (const record of deferred) emit({ type: "delivery", agentId: agent.config.agentId,
       deliveryId: record.deliveryId, messageId: record.messageId, status: "deferred", reason: TURN_END_RETRY_REASON });
@@ -1347,6 +1381,28 @@ export function createRuntimeHost(options: {
     reconcileAbsentCanonical(agent, agent.records.get(leader.deliveryId) ?? leader);
   };
 
+  const armCoalesceWindow = (
+    agent: ManagedAgent,
+    target: string,
+    firstAtMs: number,
+    dueAtMs: number,
+  ): void => {
+    const delay = Math.max(0, dueAtMs - coalesceScheduler.now());
+    const win: CoalesceWindow = {
+      target,
+      firstAtMs,
+      dueAtMs,
+      timer: null as unknown as ReturnType<typeof setTimeout>,
+    };
+    win.timer = coalesceScheduler.setTimeout(() => {
+      if (agent.coalesceWindows.get(target) !== win) return;
+      agent.coalesceWindows.delete(target);
+      void flushCoalesceTarget(agent, target);
+    }, delay);
+    win.timer.unref?.();
+    agent.coalesceWindows.set(target, win);
+  };
+
   const scheduleCoalesceWindow = (agent: ManagedAgent, target: string): void => {
     if (agent.stopped) return;
     const nowMs = coalesceScheduler.now();
@@ -1358,20 +1414,7 @@ export function createRuntimeHost(options: {
       if (nextDueAtMs <= existing.dueAtMs) return;
       coalesceScheduler.clearTimeout(existing.timer);
     }
-    const delay = Math.max(0, nextDueAtMs - nowMs);
-    const win: CoalesceWindow = {
-      target,
-      firstAtMs,
-      dueAtMs: nextDueAtMs,
-      timer: null as unknown as ReturnType<typeof setTimeout>,
-    };
-    win.timer = coalesceScheduler.setTimeout(() => {
-      if (agent.coalesceWindows.get(target) !== win) return;
-      agent.coalesceWindows.delete(target);
-      void flushCoalesceTarget(agent, target);
-    }, delay);
-    win.timer.unref?.();
-    agent.coalesceWindows.set(target, win);
+    armCoalesceWindow(agent, target, firstAtMs, nextDueAtMs);
   };
 
   const retryPending = async (agent: ManagedAgent): Promise<void> => {
@@ -2125,6 +2168,9 @@ export function createRuntimeHost(options: {
           state = "committed";
           previous.stopped = true;
           previous.generation += 1;
+          const carriedWindows = [...previous.coalesceWindows.values()].map(({ target, firstAtMs, dueAtMs }) => ({
+            target, firstAtMs, dueAtMs,
+          }));
           if (previous.poller) clearInterval(previous.poller);
           if (previous.retryTimer) clearTimeout(previous.retryTimer);
           if (previous.deliveryRetryTimer) turnEndRetryScheduler.clearTimeout(previous.deliveryRetryTimer);
@@ -2163,11 +2209,15 @@ export function createRuntimeHost(options: {
           }
           candidate.poller = setInterval(() => reconcileExternalConsumption(candidate), 250);
           candidate.poller.unref?.();
+          for (const win of carriedWindows) {
+            armCoalesceWindow(candidate, win.target, win.firstAtMs, win.dueAtMs);
+          }
           if (!candidate.authFailureActive) {
             emit({ type: "agent-status", agentId: config.agentId, status: "active", readiness: candidate.readiness ?? readiness });
           }
           await previous.session?.close("runtime candidate committed")
             .catch((error) => log("previous runtime close after candidate commit failed", String(error)));
+          if (!candidate.stopped) void retryPending(candidate);
         },
         rollback,
       };
@@ -2267,6 +2317,7 @@ export function createRuntimeHost(options: {
           delete record.errorCategory;
           delete record.retryNotBefore;
           delete record.turnEndRetryAttempts;
+          delete record.coalescedBatchMessageIds;
           record.retryable = true;
           agent.promotedInboxUpdateIds.delete(record.deliveryId);
           record.status = "pending";
@@ -2617,6 +2668,7 @@ export function createRuntimeHost(options: {
             : { inputId: existing.deliveryId, deliveryId: existing.deliveryId, kind: "wake", text: "", attempt: priorAttempt + 1 };
           delete existing.reason;
           delete existing.retryable;
+          delete existing.coalescedBatchMessageIds;
           agent.promotedInboxUpdateIds.delete(existing.deliveryId);
           setRecord(agent, existing, "pending");
           const receipt = await (telemetry?.phase(messageId, "runtime.deliver", SpanKind.PRODUCER,

@@ -204,8 +204,8 @@ test("a polled batch replies by command only when no message in it addressed the
     store.appendNdjson("inbox", { message_id: "om_at", target, content: "@ me", wake: true });
     store.appendNdjson("inbox", { message_id: "om_free_2", target, content: "B", wake: true, mentions_you: false });
     store.pollInbox({ target });
-    assert.deepEqual(store.resolveCurrentInboxSource(), { deliveryTarget: target, deliveryAnchor: "om_free_2" },
-      "an @ in the same batch keeps the reply card");
+    assert.deepEqual(store.resolveCurrentInboxSource(), { deliveryTarget: target, deliveryAnchor: "om_at" },
+      "an @ in the same batch keeps the reply card anchored on the addressed message");
 
     // An Inbox audit wakes the Agent with a reminder; it then polls a group message that never woke it.
     store.appendNdjson("inbox", { message_id: "rem_inbox_audit_1", kind: "reminder", target: "runtime:reminder", content: "audit", wake: true });

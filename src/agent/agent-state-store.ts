@@ -1179,7 +1179,8 @@ export class AgentStateStore {
         return isUserDeliveryTarget(target) && validSequence(targetSeq) && validAnchor
           ? [{ target, message_id: messageId, seq: targetSeq,
             ...(typeof envelope.kind === "string" && envelope.kind ? { kind: envelope.kind } : {}),
-            ...createdAtOf(envelope.create_time) }]
+            ...createdAtOf(envelope.create_time),
+            addressed: envelope.wake === true && envelope.mentions_you !== false }]
           : [];
       });
       const userTargets = new Set(userSources.map((source) => source.target));
@@ -1187,9 +1188,16 @@ export class AgentStateStore {
         // Only a user message that addressed the Agent opens a reply card. A message that never woke it
         // (read later, e.g. by an Inbox audit) carries no `wake` field at all, and one that woke it without
         // an @ carries `mentions_you: false`; the audit reminder itself is not a user message and does not count.
-        const addressed = envelopes.some((envelope) => envelope.wake === true && envelope.mentions_you !== false
-          && isUserDeliveryTarget(targetKeyOfInboxEnvelope(envelope)));
-        state.last_source = { ...userSources.at(-1)!, ...(addressed ? {} : { reply_by: "command" as const }) };
+        // Choose both card mode and the reply anchor from the same addressed message so a trailing
+        // non-addressed group message never hijacks the card reply anchor in a mixed batch.
+        const addressedSource = userSources.filter((source) => source.addressed).at(-1);
+        if (addressedSource) {
+          const { addressed: _addressed, ...anchor } = addressedSource;
+          state.last_source = anchor;
+        } else {
+          const { addressed: _addressed, ...anchor } = userSources.at(-1)!;
+          state.last_source = { ...anchor, reply_by: "command" as const };
+        }
       } else delete state.last_source;
       const polledIds = userSources.filter((source) => source.message_id.startsWith("om_")).map(({ target, message_id }) => ({ target, message_id }));
       if (polledIds.length) state.turn_polled = [...(state.turn_polled ?? []), ...polledIds];

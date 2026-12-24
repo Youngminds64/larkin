@@ -4,6 +4,7 @@ import os from "node:os";
 import path from "node:path";
 import { test } from "bun:test";
 import { createAgentStateStore } from "../../../dist/agent/agent-state-store.mjs";
+import { StreamReplyCoordinator } from "../../../dist/feishu/stream-reply.mjs";
 import {
   ContextPromptBuilder,
   LARKIN_CARD_STANDING_PROMPT_VERSION,
@@ -571,27 +572,143 @@ test("reminders, card interactions on chat:*, document comments, and redeliverie
   }
 });
 
-test("stage().commit() clears active coalesce timers on the previous agent instance", async () => {
+test("a new message arriving after the leader's final retry submission retains its own notification opportunity", async () => {
+  const agentId = "cli_coalescePostExhaustA1";
+  const { root, store } = makeStore("larkin-coalesce-post-exhaust-", agentId);
+  const session = new FakeSession();
+  const scheduler = new FakeScheduler();
+  const host = createRuntimeHost({
+    adapterFor: () => ({ id: "codex", capabilities: {}, async createSession() { return session; } }),
+    promptBuilder: new ContextPromptBuilder(),
+    stateStoreFor: () => store,
+    coalescePolicy: { delayMs: 1_000, maxWaitMs: 5_000 },
+    coalesceScheduler: scheduler,
+    turnEndRetryPolicy: { baseDelayMs: 1_000, maxDelayMs: 2_000, maxAttempts: 1 },
+    turnEndRetryScheduler: scheduler,
+  });
+  const target = "chat:oc_post_exhaust";
+  const statusOf = (id) => store.readJson("runtimeDeliveries", { records: [] }).records.find((r) => r.messageId === id)?.status;
+  try {
+    await host.start([{ agentId, name: agentId, runtime: "codex", model: "default", workspaceDir: root, stateDir: store.paths.root }]);
+
+    const oldMsg = { message_id: "om_old_batch", chat_id: "oc_post_exhaust", content: "old", wake: true };
+    store.appendCanonicalInboxOnce(oldMsg);
+    await host.deliver(agentId, oldMsg);
+    await scheduler.advance(1_000);
+    assert.equal(session.prompts.length, 1);
+
+    // Attempt 0 fails to poll -> schedules final retry (maxAttempts = 1).
+    session.emit({ type: "turn-start", turnId: "t-old-0" });
+    session.emit({ type: "turn-end", turnId: "t-old-0" });
+    await scheduler.advance(1_000);
+    assert.equal(session.prompts.length, 2);
+    assert.match(session.prompts[1].text, /\(1 pending message\)/);
+
+    // Final retry turn starts; a brand-new message arrives AFTER final submission and is suppressed in-flight.
+    session.emit({ type: "turn-start", turnId: "t-old-1" });
+    const newMsg = { message_id: "om_new_after_final", chat_id: "oc_post_exhaust", content: "new", wake: true };
+    store.appendCanonicalInboxOnce(newMsg);
+    assert.equal((await host.deliver(agentId, newMsg)).status, "deferred");
+    assert.equal(session.steers.length, 0);
+
+    // Final retry turn ends without polling: oldMsg exhausts to error, while newMsg MUST wake on its own.
+    session.emit({ type: "turn-end", turnId: "t-old-1" });
+    await scheduler.advance(5_000);
+    assert.equal(statusOf("om_old_batch"), "error");
+    assert.equal(statusOf("om_new_after_final"), "accepted");
+    assert.equal(session.prompts.length, 3);
+    assert.match(session.prompts[2].text, /for chat:oc_post_exhaust \(2 pending messages\)/);
+    assert.deepEqual(store.pollInbox({ target }).envelopes.map((r) => r.message_id), ["om_old_batch", "om_new_after_final"]);
+  } finally {
+    await host.shutdown("post-exhaustion arrival test complete");
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("stage().commit() clears old timers and transfers pending coalescing windows to the candidate session", async () => {
   const agentId = "cli_coalesceStageA1";
+  const { root, store } = makeStore("larkin-coalesce-stage-", agentId);
   const oldSession = new FakeSession();
   const nextSession = new FakeSession();
   const scheduler = new FakeScheduler();
   const host = createRuntimeHost({
     adapterFor: () => ({ id: "pi", capabilities: {}, async createSession(input) { return input.model === "next" ? nextSession : oldSession; } }),
     promptBuilder: new ContextPromptBuilder(),
+    stateStoreFor: () => store,
     coalescePolicy: { delayMs: 3_000, maxWaitMs: 15_000 },
     coalesceScheduler: scheduler,
   });
-  const base = { agentId, name: agentId, runtime: "pi", workspaceDir: "/tmp" };
+  const base = { agentId, name: agentId, runtime: "pi", workspaceDir: root, stateDir: store.paths.root };
   try {
     await host.start([{ ...base, model: "old" }]);
-    assert.equal((await host.deliver(agentId, { message_id: "om_stage_wait", chat_id: "oc_stage_wait" })).status, "deferred");
+    const env = { message_id: "om_stage_wait", chat_id: "oc_stage_wait", content: "staged", wake: true };
+    store.appendCanonicalInboxOnce(env);
+    assert.equal((await host.deliver(agentId, env)).status, "deferred");
     assert.equal(scheduler.pendingCount(), 1);
+    const clearedBefore = scheduler.cleared.length;
+
     const staged = await host.stage({ ...base, model: "next" });
     await staged.commit();
-    assert.equal(scheduler.pendingCount(), 0, "committing a staged candidate must clear old debounce timers");
+    assert.equal(scheduler.cleared.length, clearedBefore + 1, "old agent debounce timer must be cleared on commit");
+    assert.equal(scheduler.pendingCount(), 1, "candidate agent must take over the pending debounce window");
+
+    await scheduler.advance(3_000);
+    assert.equal(oldSession.prompts.length, 0);
+    assert.equal(nextSession.prompts.length, 1);
+    assert.match(nextSession.prompts[0].text, /for chat:oc_stage_wait \(1 pending message\)/);
+    const status = store.readJson("runtimeDeliveries", { records: [] }).records.find((r) => r.messageId === "om_stage_wait")?.status;
+    assert.equal(status, "accepted");
   } finally {
-    await host.shutdown("stage cleanup test complete");
+    await host.shutdown("stage handoff test complete");
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("mixed batch poll anchors streaming card replies on the addressed message rather than a trailing ambient row", async () => {
+  const agentId = "cli_coalesceCardAnchorA1";
+  const { root, store } = makeStore("larkin-coalesce-card-anchor-", agentId);
+  const target = "chat:oc_card_mixed";
+  const replyTo = [];
+  const ok = async () => ({ code: 0 });
+  const coordinator = new StreamReplyCoordinator({
+    channelFor: () => ({
+      rawClient: {
+        cardkit: {
+          v1: {
+            card: { create: async () => ({ code: 0, data: { card_id: "card_mixed_1" } }), update: ok, settings: ok },
+            cardElement: { content: ok },
+          },
+        },
+        im: {
+          v1: {
+            message: {
+              reply: async (request) => {
+                replyTo.push(request.path.message_id);
+                return { code: 0, data: { message_id: "om_card_reply_1", create_time: "1000" } };
+              },
+            },
+          },
+        },
+      },
+    }),
+    resolveSource: () => store.resolveCurrentInboxSource(),
+    throttleMs: 0,
+  });
+  try {
+    store.appendCanonicalInboxOnce({ message_id: "om_mixed_addressed", target, wake: true, mentions_you: true });
+    store.appendCanonicalInboxOnce({ message_id: "om_mixed_ambient", target, mentions_you: false });
+    coordinator.observe(agentId, { type: "turn-start" });
+    coordinator.observe(agentId, { type: "activity", activity: "tool", name: "command", toolId: "poll" });
+    const polled = store.pollInbox({ target });
+    assert.deepEqual(polled.envelopes.map((row) => row.message_id), ["om_mixed_addressed", "om_mixed_ambient"]);
+    assert.deepEqual(store.resolveCurrentInboxSource(), { deliveryTarget: target, deliveryAnchor: "om_mixed_addressed" });
+    coordinator.observe(agentId, { type: "tool-result", toolId: "poll", ok: true });
+    coordinator.observe(agentId, { type: "text-delta", text: "Anchored reply" });
+    coordinator.observe(agentId, { type: "turn-end" });
+    await coordinator.idle();
+    assert.deepEqual(replyTo, ["om_mixed_addressed"]);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
   }
 });
 
