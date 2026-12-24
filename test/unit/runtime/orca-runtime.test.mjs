@@ -6,25 +6,29 @@ import { afterEach, test } from "bun:test";
 import { createNativeRuntimeAdapter } from "../../../dist/runtime/runtime-adapters.mjs";
 import {
   createOrcaRuntimeAdapter,
+  listOrcaAgentModels,
+  listOrcaBots,
+  listOrcaInstalledAgents,
   orcaSoulSection,
   resolveOrcaBotDirectory,
   syncOrcaSoulSection,
+  updateOrcaBotSettings,
 } from "../../../dist/runtime/orca-runtime.mjs";
 
 const AGENT = "cli_orcaUnitA1";
-const CHAT = "7cbcf494-6627-4b7a-9637-04a35f5a0ada";
+const CHAT = "00000000-1111-4222-8333-444444444444";
 const prompt = { version: "larkin-standing-test", content: "standing rules\n", hash: "abc" };
 const context = { waitingForTool: false, silentMs: 0, turnIdleTimeoutMs: 180_000, toolIdleTimeoutMs: 900_000 };
 const roots = [];
 afterEach(() => { for (const root of roots.splice(0)) fs.rmSync(root, { recursive: true, force: true }); });
 
-function botsRoot(name = "YoungMan") {
+function botsRoot(name = "HelperBot") {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "larkin-orca-bots-"));
   roots.push(root);
-  const dir = path.join(root, "youngman");
+  const dir = path.join(root, "helperbot");
   fs.mkdirSync(dir);
   fs.writeFileSync(path.join(dir, "bot.json"), JSON.stringify({ id: "bot-id-1", name }));
-  fs.writeFileSync(path.join(dir, "SOUL.md"), "# YoungMan\n\nOwner text stays.\n");
+  fs.writeFileSync(path.join(dir, "SOUL.md"), "# HelperBot\n\nOwner text stays.\n");
   return { root, soulFile: path.join(dir, "SOUL.md") };
 }
 
@@ -41,7 +45,7 @@ function harness(options = {}) {
   const adapter = createOrcaRuntimeAdapter({
     env: { HOME: bots.root },
     botsRoot: bots.root,
-    loadBinding: options.loadBinding ?? (() => ({ bot: "YoungMan", chat: CHAT })),
+    loadBinding: options.loadBinding ?? (() => ({ bot: "HelperBot", chat: CHAT })),
     runOrca: async (command, args) => {
       calls.push([...args]);
       if (args[1] === "send") return chat.sendResult ?? ok({ status: "accepted", receipt: { requestId: `r${calls.filter((c) => c[1] === "send").length}` } });
@@ -205,7 +209,7 @@ test("session creation writes the Host's standing prompt verbatim into SOUL.md's
   const { session } = await open(h);
   const soul = fs.readFileSync(h.bots.soulFile, "utf8");
   const section = orcaSoulSection(AGENT, prompt);
-  assert.equal(soul, `# YoungMan\n\nOwner text stays.\n\n<!-- larkin:begin ${prompt.version} ${section.hash} -->\n${section.content.trimEnd()}\n<!-- larkin:end -->\n`);
+  assert.equal(soul, `# HelperBot\n\nOwner text stays.\n\n<!-- larkin:begin ${prompt.version} ${section.hash} -->\n${section.content.trimEnd()}\n<!-- larkin:end -->\n`);
   assert.ok(section.content.endsWith("\n\nstanding rules\n"), "the standing prompt is copied unchanged");
   assert.match(section.content, new RegExp(`^This bot serves Larkin Agent \`${AGENT}\`.*LARKIN_AGENT_ID=${AGENT} larkin`));
   await session.close("done");
@@ -252,11 +256,214 @@ test("SOUL.md with broken markers fails closed and is left untouched; a missing 
 });
 
 test("bot folder is resolved by bot.json name or id, and anything but one match fails", () => {
-  const { root } = botsRoot("YoungMan");
-  assert.equal(resolveOrcaBotDirectory(root, "YoungMan"), path.join(root, "youngman"));
-  assert.equal(resolveOrcaBotDirectory(root, "bot-id-1"), path.join(root, "youngman"));
+  const { root } = botsRoot("HelperBot");
+  assert.equal(resolveOrcaBotDirectory(root, "HelperBot"), path.join(root, "helperbot"));
+  assert.equal(resolveOrcaBotDirectory(root, "bot-id-1"), path.join(root, "helperbot"));
   assert.throws(() => resolveOrcaBotDirectory(root, "Other"), /找到 0 个/);
-  fs.mkdirSync(path.join(root, "youngman-2"));
-  fs.writeFileSync(path.join(root, "youngman-2", "bot.json"), JSON.stringify({ id: "x", name: "YoungMan" }));
-  assert.throws(() => resolveOrcaBotDirectory(root, "YoungMan"), /找到 2 个/);
+  fs.mkdirSync(path.join(root, "helperbot-2"));
+  fs.writeFileSync(path.join(root, "helperbot-2", "bot.json"), JSON.stringify({ id: "x", name: "HelperBot" }));
+  assert.throws(() => resolveOrcaBotDirectory(root, "HelperBot"), /找到 2 个/);
+});
+
+test("listOrcaBots parses local bots and open chats, reads launch model/effort, and excludes remote paired bots", async () => {
+  const calls = [];
+  const runOrca = async (_command, args) => {
+    calls.push([...args]);
+    if (args[0] === "bot" && args[1] === "list") {
+      return ok({
+        bots: [
+          {
+            id: "bot-local-1",
+            name: "HelperBot",
+            agent: "antigravity",
+            paused: false,
+            launch: { model: "gemini-4-neon", options: { effort: "high" } },
+            chats: { count: 2, home: true },
+          },
+          {
+            id: "bot-remote-1",
+            name: "RemoteBot",
+            agent: "codex",
+            paused: false,
+            server: { name: "remote-host", on: "remote-host" },
+          },
+        ],
+      });
+    }
+    if (args[0] === "bot" && args[1] === "chats") {
+      return ok({
+        bot: "HelperBot",
+        chats: [
+          { id: "22222222-3333-4444-8555-666666666666", title: "Secondary", home: false, closed: false },
+          { id: CHAT, title: "Home", home: true, closed: false },
+          { id: "99999999-3333-4444-8555-666666666666", title: "Archived", home: false, closed: true },
+        ],
+      });
+    }
+    return { status: 1, stdout: "", stderr: "unexpected" };
+  };
+  const bots = await listOrcaBots({ command: "orca", env: {}, runOrca });
+  assert.equal(bots.length, 1, "remote paired-server bots are excluded");
+  assert.deepEqual(bots[0], {
+    id: "bot-local-1",
+    name: "HelperBot",
+    agent: "antigravity",
+    model: "gemini-4-neon",
+    effort: "high",
+    settingsKnown: true,
+    paused: false,
+    hasHomeChat: true,
+    chatCount: 2,
+    chats: [
+      { id: CHAT, title: "Home", home: true, closed: false },
+      { id: "22222222-3333-4444-8555-666666666666", title: "Secondary", home: false, closed: false },
+    ],
+  });
+  assert.deepEqual(calls, [
+    ["bot", "list", "--json"],
+    ["bot", "chats", "--bot", "HelperBot", "--json"],
+  ]);
+});
+
+test("listOrcaInstalledAgents and listOrcaAgentModels parse Orca CLI JSON and validate agent ids", async () => {
+  const calls = [];
+  const runOrca = async (_command, args) => {
+    calls.push([...args]);
+    if (args[1] === "installed") {
+      return ok({
+        agents: [
+          { id: "antigravity", name: "Antigravity", default: false },
+          { id: "codex", name: "Codex", default: true },
+          { id: "--bad", name: "Bad" },
+        ],
+      });
+    }
+    if (args[1] === "models") {
+      return ok({
+        agent: "codex",
+        origin: "probe",
+        models: [
+          {
+            id: "gpt-6-astra",
+            label: "GPT-6 Astra",
+            isDefault: true,
+            efforts: [{ value: "low", label: "Low" }, { value: "high", label: "High" }],
+            defaultEffort: "high",
+          },
+          { id: "gpt-6-mini", label: "GPT-6 Mini", isDefault: false, efforts: [] },
+        ],
+      });
+    }
+    return { status: 1, stdout: "", stderr: "unexpected" };
+  };
+  const installed = await listOrcaInstalledAgents({ command: "orca", env: {}, runOrca });
+  assert.deepEqual(installed, [
+    { id: "antigravity", name: "Antigravity", isDefault: false },
+    { id: "codex", name: "Codex", isDefault: true },
+  ]);
+  const catalog = await listOrcaAgentModels({ command: "orca", env: {}, agent: "codex", runOrca });
+  assert.equal(catalog.agent, "codex");
+  assert.equal(catalog.origin, "probe");
+  assert.deepEqual(catalog.models, [
+    { id: "default", label: "default: GPT-6 Astra", isDefault: true, supportedReasoningEfforts: ["low", "high"], defaultReasoningEffort: "high" },
+    { id: "gpt-6-astra", label: "GPT-6 Astra", isDefault: true, supportedReasoningEfforts: ["low", "high"], defaultReasoningEffort: "high" },
+    { id: "gpt-6-mini", label: "GPT-6 Mini", isDefault: false },
+  ]);
+  await assert.rejects(() => listOrcaAgentModels({ command: "orca", env: {}, agent: "--inject", runOrca }), /智能体 ID 格式无效/);
+  assert.deepEqual(calls, [
+    ["agent", "installed", "--json"],
+    ["agent", "models", "--agent", "codex", "--json"],
+  ]);
+});
+
+test("updateOrcaBotSettings passes strict argv to orca bot set, parses updated launch settings, and validates inputs", async () => {
+  const calls = [];
+  const runOrca = async (_command, args) => {
+    calls.push([...args]);
+    if (args.includes("missing-model")) {
+      return { status: 1, stdout: JSON.stringify({ ok: false, error: { code: "invalid_argument", message: "Unknown model missing-model" } }), stderr: "" };
+    }
+    return ok({
+      bot: {
+        id: "bot-local-1",
+        name: "HelperBot",
+        agent: "codex",
+        paused: false,
+        launch: { model: "gpt-6-astra", options: { effort: "high" } },
+      },
+    });
+  };
+  const updated = await updateOrcaBotSettings({
+    command: "orca",
+    env: {},
+    settings: { bot: "HelperBot", agent: "codex", model: "gpt-6-astra", effort: "high" },
+    runOrca,
+  });
+  assert.deepEqual(calls[0], ["bot", "set", "--bot", "HelperBot", "--agent", "codex", "--model", "gpt-6-astra", "--effort", "high", "--json"]);
+  assert.equal(updated.agent, "codex");
+  assert.equal(updated.model, "gpt-6-astra");
+  assert.equal(updated.effort, "high");
+
+  await assert.rejects(
+    () => updateOrcaBotSettings({ command: "orca", env: {}, settings: { bot: "HelperBot", model: "missing-model" }, runOrca }),
+    /更新 Orca Bot 设置失败：Unknown model missing-model/,
+  );
+  await assert.rejects(
+    () => updateOrcaBotSettings({ command: "orca", env: {}, settings: { bot: "HelperBot" }, runOrca }),
+    /至少需要修改/,
+  );
+  await assert.rejects(
+    () => updateOrcaBotSettings({ command: "orca", env: {}, settings: { bot: "--evil", agent: "codex" }, runOrca }),
+    /bot 名格式无效/,
+  );
+  await assert.rejects(
+    () => updateOrcaBotSettings({ command: "orca", env: {}, settings: { bot: "HelperBot", model: "bad model; rm -rf /" }, runOrca }),
+    /模型 ID 格式无效/,
+  );
+  await assert.rejects(
+    () => updateOrcaBotSettings({ command: "orca", env: {}, settings: { bot: "HelperBot", effort: "--high" }, runOrca }),
+    /思考档位格式无效/,
+  );
+});
+
+test("listOrcaBots marks omitted model/effort as unknown (null, settingsKnown: false) and updateOrcaBotSettings passes only changed fields", async () => {
+  const calls = [];
+  const runOrca = async (_command, args) => {
+    calls.push([...args]);
+    if (args[0] === "bot" && args[1] === "list") {
+      return ok({
+        bots: [
+          { id: "bot-real-1", name: "HelperBot", agent: "antigravity", paused: false, chats: { count: 1, home: true } },
+        ],
+      });
+    }
+    if (args[0] === "bot" && args[1] === "chats") {
+      return ok({ bot: "HelperBot", chats: [{ id: CHAT, title: "Home", home: true, closed: false }] });
+    }
+    if (args[0] === "bot" && args[1] === "set") {
+      return ok({
+        bot: {
+          id: "bot-real-1",
+          name: "HelperBot",
+          agent: "antigravity",
+          paused: false,
+          launch: { model: "gemini-4-carbon", options: { effort: "high" } },
+        },
+      });
+    }
+    return { status: 1, stdout: "", stderr: "unexpected" };
+  };
+  const [listed] = await listOrcaBots({ command: "orca", env: {}, runOrca });
+  assert.equal(listed.model, null);
+  assert.equal(listed.effort, null);
+  assert.equal(listed.settingsKnown, false, "omitted model/effort in orca bot list must not be treated as explicit default");
+
+  const effortOnly = await updateOrcaBotSettings({ command: "orca", env: {}, settings: { bot: "HelperBot", effort: "high" }, runOrca });
+  assert.deepEqual(calls.at(-1), ["bot", "set", "--bot", "HelperBot", "--effort", "high", "--json"]);
+  assert.equal(effortOnly.settingsKnown, true);
+  assert.equal(effortOnly.model, "gemini-4-carbon");
+  assert.equal(effortOnly.effort, "high");
+
+  await updateOrcaBotSettings({ command: "orca", env: {}, settings: { bot: "HelperBot", model: "gemini-4-carbon" }, runOrca });
+  assert.deepEqual(calls.at(-1), ["bot", "set", "--bot", "HelperBot", "--model", "gemini-4-carbon", "--json"]);
 });

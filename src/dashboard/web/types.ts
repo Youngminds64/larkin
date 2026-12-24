@@ -75,7 +75,7 @@ export interface DashboardAgent {
 
 export interface RuntimeReadinessView {
   runtime?: "codex" | "claude" | "pi" | "cursor" | "antigravity" | "orca";
-  state: "missing" | "unauthenticated" | "incompatible" | "ready";
+  state: "missing" | "unauthenticated" | "unavailable" | "incompatible" | "ready";
   executable?: string;
   version?: string;
   reason?: string;
@@ -111,6 +111,8 @@ export interface ConfigAgent {
   fastMode?: boolean;
   /** Effective reply mode (own or global); null means the Runtime default (LARKIN_REPLY_MODE, else cli). */
   replyMode?: "card" | "cli" | null;
+  /** Bound local Orca bot and chat when using the orca runtime. */
+  orca?: { bot: string; chat: string } | null;
   mention: { override: "inherit" | "require" | "free"; effective: "require" | "free"; source: "global" | "agent" };
   inboxAudit: {
     override: { enabled: "inherit" | "on" | "off"; intervalMs: "inherit" | number };
@@ -125,10 +127,54 @@ export interface ConfigAgent {
 export interface RuntimeModel {
   id: string;
   label?: string;
+  isDefault?: boolean;
   supportedReasoningEfforts?: string[];
   defaultReasoningEffort?: string;
   /** Codex only: the model offers the Fast speed tier. */
   supportsFast?: boolean;
+}
+
+export interface OrcaBotChatSummary {
+  id: string;
+  title: string;
+  home: boolean;
+  closed: boolean;
+}
+
+export interface OrcaBotSummary {
+  id: string;
+  name: string;
+  agent: string;
+  model: string | null;
+  effort: string | null;
+  settingsKnown?: boolean;
+  paused: boolean;
+  hasHomeChat: boolean;
+  chatCount: number;
+  chats: OrcaBotChatSummary[];
+}
+
+export interface OrcaInstalledAgent {
+  id: string;
+  name: string;
+  isDefault: boolean;
+}
+
+export interface OrcaBotsResponse {
+  available: boolean;
+  reason?: "missing" | "unreachable";
+  message?: string;
+  bots: OrcaBotSummary[];
+  agents: OrcaInstalledAgent[];
+}
+
+export interface OrcaModelsResponse {
+  available: boolean;
+  agent: string;
+  origin?: string | null;
+  reason?: "missing" | "unavailable";
+  message?: string;
+  models: RuntimeModel[];
 }
 
 export interface ConfigResponse {
