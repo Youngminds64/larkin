@@ -59,6 +59,7 @@ function setup() {
     promptBuilder: new ContextPromptBuilder(),
     stateStoreFor: () => store,
     turnEndRetryPolicy: { baseDelayMs: 20, maxDelayMs: 20, maxAttempts: 3 },
+    notificationCoalesce: { delayMs: 0 },
   });
   host.subscribe((event) => events.push(event));
   const nextWait = async (requestId) => {
@@ -82,12 +83,12 @@ test("a wake opens one turn, busy input steers it with --now, and the turn ends 
     assert.match(h.sends[0].text, /^The Larkin Inbox changed for chat:oc_orca\b/, "the Host's own notice text is sent unchanged");
     assert.equal(h.host.isBusy(h.agentId), true);
 
-    const second = { message_id: "om_orca_2", chat_id: "oc_orca", content: "PRIVATE second message" };
+    const second = { message_id: "om_orca_2", chat_id: "oc_orca_2", content: "PRIVATE second message" };
     h.store.appendNdjson("inbox", second);
     assert.equal((await h.host.deliver(h.agentId, second)).status, "accepted");
     assert.equal(h.sends.length, 2);
     assert.equal(h.sends[1].now, true, "a message for a working bot steers its running turn");
-    assert.match(h.sends[1].text, /Inbox changed for chat:oc_orca/);
+    assert.match(h.sends[1].text, /Inbox changed for chat:oc_orca_2/);
 
     // The bot polls (both rows drain), Orca reports the first request shared, then the turn's end.
     assert.deepEqual(h.store.pollInbox().envelopes.map((row) => row.message_id), ["om_orca_1", "om_orca_2"]);
