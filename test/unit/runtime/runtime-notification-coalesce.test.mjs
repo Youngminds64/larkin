@@ -664,6 +664,130 @@ test("stage().commit() clears old timers and transfers pending coalescing window
   }
 });
 
+test.each([
+  ["retry timer remains armed until hot-switch", false],
+  ["retry timer fires while the old Pi context query is pending", true],
+])("stage().commit() isolates candidate retry state from a retiring Pi session when %s", async (_scenario, retryAlreadyFired) => {
+  const agentId = "cli_coalesceStagePiA1";
+  const { root, store } = makeStore("larkin-coalesce-stage-pi-", agentId);
+  const oldSession = new FakeSession();
+  const nextSession = new FakeSession();
+  const scheduler = new FakeScheduler();
+  const host = createRuntimeHost({
+    adapterFor: (runtime) => ({
+      id: runtime,
+      capabilities: {},
+      async createSession(input) { return input.model === "next" ? nextSession : oldSession; },
+    }),
+    promptBuilder: new ContextPromptBuilder(),
+    stateStoreFor: () => store,
+    coalescePolicy: { delayMs: 1_000, maxWaitMs: 5_000 },
+    coalesceScheduler: scheduler,
+    turnEndRetryPolicy: { baseDelayMs: 1_000, maxDelayMs: 2_000, maxAttempts: 1 },
+    turnEndRetryScheduler: scheduler,
+  });
+  const config = { agentId, name: agentId, runtime: "pi", model: "old", workspaceDir: root, stateDir: store.paths.root };
+  let releaseContextUsage;
+  const oldContextUsage = new Promise((resolve) => { releaseContextUsage = resolve; });
+  const statusOf = (id) => store.readJson("runtimeDeliveries", { records: [] }).records.find((r) => r.messageId === id)?.status;
+  try {
+    await host.start([config]);
+    const env = { message_id: "om_stage_pi_retry", chat_id: "oc_stage_pi", content: "retry me", wake: true };
+    store.appendCanonicalInboxOnce(env);
+    await host.deliver(agentId, env);
+    await scheduler.advance(1_000);
+    assert.equal(oldSession.prompts.length, 1);
+    assert.equal(statusOf("om_stage_pi_retry"), "accepted");
+
+    oldSession.getContextUsage = async () => oldContextUsage;
+    oldSession.compact = async () => {};
+    oldSession.emit({ type: "turn-start", turnId: "pi-old-1" });
+    oldSession.emit({ type: "turn-end", turnId: "pi-old-1" });
+    assert.equal(statusOf("om_stage_pi_retry"), "pending");
+    if (retryAlreadyFired) await scheduler.advance(1_000);
+
+    const closeOld = oldSession.close.bind(oldSession);
+    oldSession.close = async (reason) => {
+      releaseContextUsage(null);
+      await closeOld(reason);
+    };
+    const staged = await host.stage({ ...config, runtime: "codex", model: "next" });
+    await staged.commit();
+    await scheduler.advance(15_000);
+    assert.equal(oldSession.prompts.length, 1, "retired Pi session must never receive another prompt");
+    assert.equal(nextSession.prompts.length, 1, "candidate session must independently send the retry wake");
+    assert.equal(statusOf("om_stage_pi_retry"), "accepted");
+    assert.equal(store.readNdjson("inbox").length, 1);
+  } finally {
+    releaseContextUsage?.(null);
+    await host.shutdown("stage Pi isolation test complete");
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("stage().commit() preserves both an unexpired debounce window and a future turn-end backoff across hot-switch", async () => {
+  const agentId = "cli_coalesceStageComboA1";
+  const { root, store } = makeStore("larkin-coalesce-stage-combo-", agentId);
+  const oldSession = new FakeSession();
+  const nextSession = new FakeSession();
+  const scheduler = new FakeScheduler();
+  const host = createRuntimeHost({
+    adapterFor: (runtime) => ({
+      id: runtime,
+      capabilities: {},
+      async createSession(input) { return input.model === "next" ? nextSession : oldSession; },
+    }),
+    promptBuilder: new ContextPromptBuilder(),
+    stateStoreFor: () => store,
+    coalescePolicy: { delayMs: 3_000, maxWaitMs: 15_000 },
+    coalesceScheduler: scheduler,
+    turnEndRetryPolicy: { baseDelayMs: 1_000, maxDelayMs: 2_000, maxAttempts: 2 },
+    turnEndRetryScheduler: scheduler,
+  });
+  const config = { agentId, name: agentId, runtime: "codex", model: "old", workspaceDir: root, stateDir: store.paths.root };
+  try {
+    await host.start([config]);
+    // Target B gets a wake, ends without polling -> enters 1000ms retryNotBefore backoff.
+    const msgB = { message_id: "om_combo_b", chat_id: "oc_combo_b", content: "b", wake: true };
+    store.appendCanonicalInboxOnce(msgB);
+    await host.deliver(agentId, msgB);
+    await scheduler.advance(3_000);
+    assert.equal(oldSession.prompts.length, 1);
+    oldSession.emit({ type: "turn-start", turnId: "combo-b-0" });
+    oldSession.emit({ type: "turn-end", turnId: "combo-b-0" });
+
+    // Target A arrives and enters a 3000ms debounce window while Target B is in 1000ms backoff.
+    const msgA = { message_id: "om_combo_a", chat_id: "oc_combo_a", content: "a", wake: true };
+    store.appendCanonicalInboxOnce(msgA);
+    assert.equal((await host.deliver(agentId, msgA)).status, "deferred");
+
+    // Hot-switch while both Target A (debounce) and Target B (backoff) are pending.
+    const staged = await host.stage({ ...config, model: "next" });
+    await staged.commit();
+
+    // At +1000ms: Target B's retry backoff fires on candidate as a wake.
+    await scheduler.advance(1_000);
+    assert.equal(oldSession.prompts.length, 1);
+    assert.equal(nextSession.prompts.length, 1);
+    assert.match(nextSession.prompts[0].text, /for chat:oc_combo_b \(1 pending message\)/);
+
+    // Target B finishes and consumes its row before Target A's debounce expires.
+    nextSession.emit({ type: "turn-start", turnId: "combo-b-1" });
+    store.pollInbox({ target: "chat:oc_combo_b" });
+    nextSession.emit({ type: "turn-end", turnId: "combo-b-1" });
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.equal(nextSession.prompts.length, 1, "Target A's unexpired debounce window must still be respected");
+
+    // At +2000ms (total 3000ms since Target A arrived): Target A fires on candidate as a wake.
+    await scheduler.advance(2_000);
+    assert.equal(nextSession.prompts.length, 2);
+    assert.match(nextSession.prompts[1].text, /for chat:oc_combo_a \(1 pending message\)/);
+  } finally {
+    await host.shutdown("stage combo handoff test complete");
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
 test("mixed batch poll anchors streaming card replies on the addressed message rather than a trailing ambient row", async () => {
   const agentId = "cli_coalesceCardAnchorA1";
   const { root, store } = makeStore("larkin-coalesce-card-anchor-", agentId);
