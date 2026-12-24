@@ -67,7 +67,9 @@ export interface DeliveryRecord {
   reason?: string; retryable?: boolean; errorCategory?: string;
   /** Bounded retries caused specifically by a Runtime turn ending before Inbox consumption. */
   turnEndRetryAttempts?: number;
-  /** ISO time before which a deferred turn-end redelivery may not be resubmitted. */
+  /** Consecutive idle submission failures waiting for exponential backoff before retry. */
+  submitRetryAttempts?: number;
+  /** ISO time before which a deferred redelivery may not be resubmitted. */
   retryNotBefore?: string;
   /** Bounded provider identity for a terminal auth failure; never a secret. */
   authProvider?: string;
@@ -118,7 +120,7 @@ interface ManagedAgent {
   launchId: string; busy: boolean; submitting: boolean; starting: Promise<RuntimeSession> | null;
   retryAfterSubmit: boolean; retryPendingInFlight: Promise<void> | null;
   records: Map<string, DeliveryRecord>; byMessage: Map<string, string>; generation: number;
-  poller: NodeJS.Timeout | null; retryTimer: NodeJS.Timeout | null; deliveryRetryTimer: NodeJS.Timeout | null; recreateAttempts: number;
+  poller: NodeJS.Timeout | null; retryTimer: NodeJS.Timeout | null; deliveryRetryTimer: NodeJS.Timeout | null; deliveryRetryDueAtMs: number | null; recreateAttempts: number;
   coalesceWindows: Map<string, CoalesceWindow>;
   submittingDeliveryIds: Set<string>;
   stabilityTimer: NodeJS.Timeout | null; recreateReason: string | null;
@@ -966,14 +968,18 @@ export function createRuntimeHost(options: {
   };
   const pickCoalesceLeader = (agent: ManagedAgent, target: string): DeliveryRecord | undefined => {
     let chosen: DeliveryRecord | undefined;
-    let chosenAttempts = -1;
+    let chosenTurnEndAttempts = -1;
+    let chosenSubmitAttempts = -1;
     for (const candidate of agent.records.values()) {
       if (candidate.status !== "pending" || !isCoalesceableRecord(candidate)
           || candidate.target !== target || !isRetryDue(candidate)) continue;
-      const attempts = candidate.turnEndRetryAttempts ?? 0;
-      if (attempts > chosenAttempts) {
+      const turnEndAttempts = candidate.turnEndRetryAttempts ?? 0;
+      const submitAttempts = candidate.submitRetryAttempts ?? 0;
+      if (turnEndAttempts > chosenTurnEndAttempts
+          || (turnEndAttempts === chosenTurnEndAttempts && submitAttempts > chosenSubmitAttempts)) {
         chosen = candidate;
-        chosenAttempts = attempts;
+        chosenTurnEndAttempts = turnEndAttempts;
+        chosenSubmitAttempts = submitAttempts;
       }
     }
     return chosen;
@@ -982,6 +988,7 @@ export function createRuntimeHost(options: {
     if (!agent.deliveryRetryTimer) return;
     turnEndRetryScheduler.clearTimeout(agent.deliveryRetryTimer);
     agent.deliveryRetryTimer = null;
+    agent.deliveryRetryDueAtMs = null;
   };
   const pendingRetryDeadlineMs = (
     agent: ManagedAgent,
@@ -1007,7 +1014,7 @@ export function createRuntimeHost(options: {
     clearDeliveryRetryTimer(agent);
   }
   const schedulePendingRetry = (agent: ManagedAgent, scheduleOptions?: { futureOnly?: boolean }): void => {
-    if (agent.stopped || agent.deliveryRetryTimer) return;
+    if (agent.stopped) return;
     const nowMs = turnEndRetryScheduler.now();
     const futureOnly = scheduleOptions?.futureOnly === true;
     let next = Number.POSITIVE_INFINITY;
@@ -1016,13 +1023,41 @@ export function createRuntimeHost(options: {
       if (at !== null && at < next) next = at;
     }
     if (!Number.isFinite(next)) return;
+    if (agent.deliveryRetryTimer) {
+      if (agent.deliveryRetryDueAtMs !== null && agent.deliveryRetryDueAtMs <= next) return;
+      clearDeliveryRetryTimer(agent);
+    }
     const delay = Math.max(0, next - nowMs);
+    agent.deliveryRetryDueAtMs = next;
     agent.deliveryRetryTimer = turnEndRetryScheduler.setTimeout(() => {
       agent.deliveryRetryTimer = null;
+      agent.deliveryRetryDueAtMs = null;
       if (agent.stopped) return;
       void retryPending(agent);
     }, delay);
     agent.deliveryRetryTimer.unref?.();
+  };
+  const applyIdleSubmitRetryBackoff = (agent: ManagedAgent, record: DeliveryRecord): void => {
+    const attempt = (record.submitRetryAttempts ?? 0) + 1;
+    const delay = Math.max(1, turnEndRetryDelayMs(attempt));
+    record.submitRetryAttempts = attempt;
+    record.retryNotBefore = new Date(turnEndRetryScheduler.now() + delay).toISOString();
+  };
+  const clearSubmitRetryBackoffs = (agent: ManagedAgent, persistChanges = true): boolean => {
+    let changed = false;
+    for (const record of agent.records.values()) {
+      if (record.status !== "pending" || !(record.submitRetryAttempts && record.submitRetryAttempts > 0)) continue;
+      delete record.submitRetryAttempts;
+      delete record.retryNotBefore;
+      record.updatedAt = now();
+      changed = true;
+    }
+    if (changed) {
+      if (persistChanges) emitConsumed(agent, persist(agent));
+      clearDeliveryRetryTimer(agent);
+      schedulePendingRetry(agent, { futureOnly: true });
+    }
+    return changed;
   };
   const INBOX_UPDATE_PROMOTE_REASON = "accepted inbox_update promoted after Agent became idle";
   const isInboxUpdateKind = (kind: unknown): boolean => kind === "inbox_update" || kind === "inbox-update";
@@ -1267,13 +1302,15 @@ export function createRuntimeHost(options: {
     return Boolean(failure && authFailureAppliesTo(authFailureScopeOf(agent), failure));
   };
 
-  const resultFor = (agent: ManagedAgent, record: DeliveryRecord, result: RuntimeInputResult): DeliveryReceipt => {
+  const resultFor = (agent: ManagedAgent, record: DeliveryRecord, result: RuntimeInputResult, busy: boolean): DeliveryReceipt => {
     if (result.status === "accepted") {
       if (record.errorCategory !== "context_window") {
         delete record.reason;
         delete record.errorCategory;
       }
       delete record.retryable;
+      delete record.retryNotBefore;
+      delete record.submitRetryAttempts;
       const finalRecord = setRecord(agent, record, "accepted");
       if (finalRecord.status !== "consumed") emit({ type: "delivery", agentId: agent.config.agentId,
         deliveryId: record.deliveryId, messageId: record.messageId, status: "accepted" });
@@ -1290,6 +1327,8 @@ export function createRuntimeHost(options: {
         record.retryable = false;
         record.errorCategory = "auth";
         record.authProvider = missing.provider;
+        delete record.retryNotBefore;
+        delete record.submitRetryAttempts;
         const finalRecord = setRecord(agent, record, "error");
         if (finalRecord.status !== "consumed") emit({ type: "delivery", agentId: agent.config.agentId,
           deliveryId: record.deliveryId, messageId: record.messageId, status: "error", reason });
@@ -1304,10 +1343,22 @@ export function createRuntimeHost(options: {
     const retryable = result.status === "deferred" || result.retryable;
     if (record.errorCategory !== "context_window") record.reason = result.reason;
     record.retryable = retryable;
+    const shouldScheduleBackoff = retryable && !busy && !agent.turnInProgress && !agent.stopped;
+    if (shouldScheduleBackoff) {
+      applyIdleSubmitRetryBackoff(agent, record);
+    } else if (retryable && busy && !agent.turnInProgress && !agent.stopped) {
+      agent.retryAfterSubmit = true;
+    } else if (!retryable) {
+      delete record.retryNotBefore;
+      delete record.submitRetryAttempts;
+    }
     const finalRecord = setRecord(agent, record, retryable ? "pending" : "error");
     if (finalRecord.status === "consumed") return { status: "accepted", deliveryId: record.deliveryId };
     const status = retryable ? "deferred" : "error";
     emit({ type: "delivery", agentId: agent.config.agentId, deliveryId: record.deliveryId, messageId: record.messageId, status, reason: result.reason });
+    if (shouldScheduleBackoff) {
+      schedulePendingRetry(agent, { futureOnly: true });
+    }
     return retryable
       ? { status: "deferred", deliveryId: record.deliveryId, reason: result.reason }
       : { status: "error", deliveryId: record.deliveryId, reason: result.reason, retryable: false };
@@ -1319,6 +1370,7 @@ export function createRuntimeHost(options: {
     }
     agent.submittingDeliveryIds.add(record.deliveryId);
     let enteredSubmit = false;
+    let activeSession: RuntimeSession | null = null;
     try {
       const proactive = agent.piProactiveCompaction
         && agent.piProactiveCompactionGeneration === agent.generation
@@ -1357,8 +1409,9 @@ export function createRuntimeHost(options: {
         return quarantineRecord(agent, record, prepared.code);
       }
       const session = await ensureSession(agent);
+      activeSession = session;
       if (agent.stopped || agent.session !== session) {
-        if (!busy) agent.busy = false;
+        if (!busy && agent.session === session) agent.busy = false;
         return { status: "deferred", deliveryId: record.deliveryId, reason: "runtime Agent is stopped" };
       }
       delete record.retryNotBefore;
@@ -1381,11 +1434,11 @@ export function createRuntimeHost(options: {
       } else if (result.status === "deferred" && !busy && !agent.turnInProgress && !agent.watchdogTimer) {
         armWatchdog(agent, session, "init");
       }
-      return resultFor(agent, record, result);
+      return resultFor(agent, record, result, busy);
     } catch (error) {
-      if (enteredSubmit && !busy) agent.busy = false;
-      if (agent.stopped) {
-        return { status: "deferred", deliveryId: record.deliveryId, reason: "runtime Agent is stopped" };
+      if (enteredSubmit && !busy && (!activeSession || agent.session === activeSession)) agent.busy = false;
+      if (agent.stopped || (activeSession && agent.session !== activeSession)) {
+        return { status: "deferred", deliveryId: record.deliveryId, reason: "runtime session replaced before input result" };
       }
       const reason = error instanceof Error ? error.message : String(error);
       if (record.errorCategory !== "context_window") {
@@ -1393,8 +1446,20 @@ export function createRuntimeHost(options: {
         delete record.errorCategory;
       }
       record.retryable = true;
-      setRecord(agent, record, "pending");
+      const shouldScheduleBackoff = !busy && !agent.turnInProgress;
+      if (shouldScheduleBackoff) {
+        applyIdleSubmitRetryBackoff(agent, record);
+      } else if (busy && !agent.turnInProgress) {
+        agent.retryAfterSubmit = true;
+      }
+      const finalRecord = setRecord(agent, record, "pending");
+      if (finalRecord.status === "consumed") {
+        return { status: "accepted", deliveryId: record.deliveryId };
+      }
       emit({ type: "delivery", agentId: agent.config.agentId, deliveryId: record.deliveryId, messageId: record.messageId, status: "deferred", reason });
+      if (shouldScheduleBackoff) {
+        schedulePendingRetry(agent, { futureOnly: true });
+      }
       return { status: "deferred", deliveryId: record.deliveryId, reason };
     } finally {
       agent.submittingDeliveryIds.delete(record.deliveryId);
@@ -1620,8 +1685,16 @@ export function createRuntimeHost(options: {
     agent.recreateReason = reason;
     if (agent.stabilityTimer) clearTimeout(agent.stabilityTimer);
     agent.stabilityTimer = null;
-    for (const record of agent.records.values()) if (isActiveDelivery(record.status)) record.status = "pending";
+    for (const record of agent.records.values()) {
+      if (isActiveDelivery(record.status)) record.status = "pending";
+      if (record.status === "pending" && record.submitRetryAttempts && record.submitRetryAttempts > 0) {
+        delete record.submitRetryAttempts;
+        delete record.retryNotBefore;
+      }
+    }
     emitConsumed(agent, persist(agent));
+    clearDeliveryRetryTimer(agent);
+    schedulePendingRetry(agent, { futureOnly: true });
     emit({ type: "agent-status", agentId: agent.config.agentId, status: "error", error: reason });
     void session.close(`replace after ${reason}`)
       .catch((error) => log("runtime close after replacement failed", String(error)))
@@ -1642,10 +1715,16 @@ export function createRuntimeHost(options: {
     agent.stabilityTimer = null;
     for (const record of agent.records.values()) {
       if (!isActiveDelivery(record.status)) continue;
+      if (record.submitRetryAttempts && record.submitRetryAttempts > 0) {
+        delete record.submitRetryAttempts;
+        delete record.retryNotBefore;
+      }
       setRecord(agent, record, "pending");
       emit({ type: "delivery", agentId: agent.config.agentId, deliveryId: record.deliveryId,
         messageId: record.messageId, status: "deferred", reason: message });
     }
+    clearDeliveryRetryTimer(agent);
+    schedulePendingRetry(agent, { futureOnly: true });
     emit({ type: "agent-status", agentId: agent.config.agentId, status: "error", error: message });
     const recovery = (async () => {
       try {
@@ -1872,6 +1951,7 @@ export function createRuntimeHost(options: {
       agent.config.sessionId = event.sessionId;
       emit({ type: "session", agentId: agent.config.agentId, runtime: agent.adapter.id, sessionId: event.sessionId, launchId: agent.launchId,
         ...(event.model ? { model: event.model } : {}), ...(event.reasoningEffort ? { reasoningEffort: event.reasoningEffort } : {}) });
+      clearSubmitRetryBackoffs(agent);
       // A runtime can defer input until its session is ready (Codex before thread/start or thread/resume returns);
       // nothing else would resubmit that delivery, so retry pending work once the session reports in.
       void retryPending(agent);
@@ -2284,6 +2364,7 @@ export function createRuntimeHost(options: {
             poller: null,
             retryTimer: null,
             deliveryRetryTimer: null,
+            deliveryRetryDueAtMs: null,
             recreateAttempts: 0,
             coalesceWindows: new Map(),
             submittingDeliveryIds: new Set(),
@@ -2443,6 +2524,7 @@ export function createRuntimeHost(options: {
           delete record.errorCategory;
           delete record.retryNotBefore;
           delete record.turnEndRetryAttempts;
+          delete record.submitRetryAttempts;
           delete record.coalescedBatchMessageIds;
           record.retryable = true;
           agent.promotedInboxUpdateIds.delete(record.deliveryId);
@@ -2685,7 +2767,7 @@ export function createRuntimeHost(options: {
           retryPendingInFlight: null,
           records: new Map(persisted.records.map((record) => [record.deliveryId, record])),
           byMessage: new Map(persisted.records.map((record) => [record.messageId, record.deliveryId])),
-          generation: 0, poller: null, retryTimer: null, deliveryRetryTimer: null, recreateAttempts: 0,
+          generation: 0, poller: null, retryTimer: null, deliveryRetryTimer: null, deliveryRetryDueAtMs: null, recreateAttempts: 0,
           coalesceWindows: new Map(), submittingDeliveryIds: new Set(),
           stabilityTimer: null, recreateReason: null, watchdogTimer: null, watchdogEpoch: 0, watchdogLastProgressAt: 0,
           watchdogCanceling: false, activeToolIds: new Set(), anonToolSeq: 0,
@@ -2794,6 +2876,8 @@ export function createRuntimeHost(options: {
             : { inputId: existing.deliveryId, deliveryId: existing.deliveryId, kind: "wake", text: "", attempt: priorAttempt + 1 };
           delete existing.reason;
           delete existing.retryable;
+          delete existing.retryNotBefore;
+          delete existing.submitRetryAttempts;
           delete existing.coalescedBatchMessageIds;
           agent.promotedInboxUpdateIds.delete(existing.deliveryId);
           setRecord(agent, existing, "pending");

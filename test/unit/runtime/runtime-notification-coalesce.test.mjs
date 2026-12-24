@@ -19,6 +19,7 @@ import {
   resolveNotificationCoalescePolicy,
   toStored,
 } from "../../../dist/platform/config.mjs";
+import { createNativeRuntimeAdapter } from "../../../dist/runtime/runtime-adapters.mjs";
 import { createRuntimeHost } from "../../../dist/runtime/runtime-host.mjs";
 
 class FakeSession {
@@ -506,6 +507,8 @@ test("submission failure leaves target unwedged and retries with updated live co
     stateStoreFor: () => store,
     coalescePolicy: { delayMs: 1_000, maxWaitMs: 5_000 },
     coalesceScheduler: scheduler,
+    turnEndRetryPolicy: { baseDelayMs: 1_000, maxDelayMs: 2_000, maxAttempts: 2 },
+    turnEndRetryScheduler: scheduler,
   });
   try {
     await host.start([{ agentId, name: agentId, runtime: "codex", model: "default", workspaceDir: root, stateDir: store.paths.root }]);
@@ -969,11 +972,12 @@ test("transport deferral at retry deadline does not reuse the spent deadline and
     outage = true;
     await scheduler.advance(1_000);
     assert.deepEqual(submissionTimes.filter((time) => time === retryDeadline), [retryDeadline]);
-    assert.equal(scheduler.pendingCount(), 0, "spent retryNotBefore must not re-arm a 0ms timer");
+    assert.equal(scheduler.pendingCount(), 1, "idle submission failure must schedule a single future backoff timer");
     const rowAfterFailure = store.readJson("runtimeDeliveries", { records: [] }).records
       .find((r) => r.messageId === "om_retry_outage_1");
     assert.equal(rowAfterFailure?.status, "pending");
-    assert.equal(rowAfterFailure?.retryNotBefore, undefined);
+    assert.equal(Date.parse(rowAfterFailure?.retryNotBefore ?? ""), retryDeadline + 1_000);
+    assert.equal(rowAfterFailure?.submitRetryAttempts, 1);
     assert.equal(rowAfterFailure?.turnEndRetryAttempts, 1);
 
     // Transport recovers -> init watchdog replaces session and automatically retries.
@@ -1136,7 +1140,8 @@ test("ongoing outage across two topics' deadlines avoids zero-delay loops and re
     await scheduler.advance(500);
     assert.equal(attempts.filter((item) => item.at === deadlineB).length, 1, "Topic B must attempt only once at deadlineB");
     assert.match(attempts.at(-1).text, /chat:oc_two_out_b/);
-    assert.equal(scheduler.pendingCount(), 0);
+    assert.equal(scheduler.pendingCount(), 1, "future submit backoff timer remains armed without 0ms spin");
+    assert.ok([...scheduler.timers.values()].every((timer) => timer.dueAt > deadlineB));
 
     // Outage clears -> watchdog recovers Topic A, and turn-end drains Topic B.
     outage = false;
@@ -1297,5 +1302,181 @@ test("turn-end reconciliation with an elapsed retry on another topic does not do
   } finally {
     await host.shutdown("turn-end elapsed retry test complete");
     fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("real Pi adapter retryable compaction rejection backs off without zero-delay spin and auto-recovers coalesced batch", async () => {
+  const agentId = "cli_coalescePiCompactionRetryA1";
+  const { root, store } = makeStore("larkin-coalesce-pi-compaction-", agentId);
+  const scheduler = new FakeScheduler();
+  const submissions = [];
+  let sdkListener;
+  const adapter = createNativeRuntimeAdapter("pi", {
+    createPiSession: async () => ({
+      sessionId: "pi-compaction-retry-session",
+      prompt(text) {
+        submissions.push({ text, at: scheduler.now() });
+        if (submissions.length === 2) {
+          throw new Error("Pi RPC prompt failed: Cannot submit a prompt while compaction is in progress. Wait for compaction to finish and retry.");
+        }
+      },
+      steer() {},
+      abort() {},
+      subscribe(listener) { sdkListener = listener; return () => {}; },
+    }),
+  });
+  const host = createRuntimeHost({
+    adapterFor: () => adapter,
+    promptBuilder: new ContextPromptBuilder(),
+    stateStoreFor: () => store,
+    coalescePolicy: { delayMs: 1_000, maxWaitMs: 5_000 },
+    coalesceScheduler: scheduler,
+    turnEndRetryPolicy: { baseDelayMs: 1_000, maxDelayMs: 2_000, maxAttempts: 1 },
+    turnEndRetryScheduler: scheduler,
+    watchdogPolicy: { initTimeoutMs: 100 },
+    retryPolicy: { baseDelayMs: 5 },
+  });
+  const target = "chat:oc_pi_compact_retry";
+  const readRows = () => store.readJson("runtimeDeliveries", { records: [] }).records;
+  try {
+    await host.start([{ agentId, name: agentId, runtime: "pi", model: "default", workspaceDir: root, stateDir: store.paths.root }]);
+    for (const id of ["om_pi_compact_1", "om_pi_compact_2"]) {
+      const envelope = { message_id: id, target, content: "synthetic", wake: true };
+      store.appendCanonicalInboxOnce(envelope);
+      assert.equal((await host.deliver(agentId, envelope)).status, "deferred");
+    }
+    await scheduler.advance(1_000);
+    assert.equal(submissions.length, 1);
+
+    // First turn ends without polling -> schedules turn-end retry at +1000ms.
+    sdkListener({ type: "turn_start", turnIndex: 0 });
+    sdkListener({ type: "agent_end", willRetry: false, messages: [] });
+    sdkListener({ type: "agent_settled" });
+    const retryAt = scheduler.now() + 1_000;
+    await scheduler.advance(1_000);
+
+    // Rejection happened once at retryAt and scheduled strictly future submit backoff without touching turnEndRetryAttempts.
+    assert.equal(submissions.filter((item) => item.at === retryAt).length, 1);
+    assert.equal(submissions.length, 2);
+    const leaderRow = readRows().find((row) => row.messageId === "om_pi_compact_1");
+    assert.equal(leaderRow?.status, "pending");
+    assert.equal(leaderRow?.turnEndRetryAttempts, 1);
+    assert.equal(leaderRow?.submitRetryAttempts, 1);
+    assert.equal(Date.parse(leaderRow?.retryNotBefore ?? ""), retryAt + 1_000);
+
+    // Compaction ends without starting a turn; advancing backoff automatically recovers and delivers both messages.
+    sdkListener({ type: "compaction_end", reason: "manual", aborted: false });
+    await scheduler.advance(1_000);
+    assert.equal(submissions.length, 3);
+    assert.deepEqual(readRows().map((row) => row.status).sort(), ["accepted", "pending"]);
+    const recoveredLeader = readRows().find((row) => row.messageId === "om_pi_compact_1");
+    assert.equal(recoveredLeader?.submitRetryAttempts, undefined);
+    assert.equal(recoveredLeader?.retryNotBefore, undefined);
+    assert.equal(recoveredLeader?.turnEndRetryAttempts, 1);
+    assert.deepEqual(
+      store.pollInbox({ target }).envelopes.map((row) => row.message_id),
+      ["om_pi_compact_1", "om_pi_compact_2"],
+    );
+  } finally {
+    await host.shutdown("pi compaction retry test complete");
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("all idle submission failure modes use bounded non-zero backoff, preserve another topic's timer, and recover automatically", async () => {
+  const failureModes = [
+    {
+      name: "deferred",
+      fail: (input) => ({ status: "deferred", inputId: input.inputId, reason: "temporary transport deferral" }),
+    },
+    {
+      name: "rejected-retryable",
+      fail: (input) => ({ status: "rejected", inputId: input.inputId, retryable: true, reason: "compaction busy" }),
+    },
+    {
+      name: "thrown-error",
+      fail: () => { throw new Error("transient RPC exception"); },
+    },
+  ];
+  for (const mode of failureModes) {
+    const modeTag = mode.name.replace(/-/g, "");
+    const agentId = `cli_coalesceMode${modeTag}A1`;
+    const { root, store } = makeStore(`larkin-coalesce-mode-${mode.name}-`, agentId);
+    const scheduler = new FakeScheduler();
+    const session = new FakeSession();
+    const attempts = [];
+    let failing = false;
+    session.nextPrompt = (input) => {
+      attempts.push({ at: scheduler.now(), text: input.text });
+      if (failing) return mode.fail(input);
+      return { status: "accepted", inputId: input.inputId };
+    };
+    const host = createRuntimeHost({
+      adapterFor: () => ({ id: "codex", capabilities: {}, async createSession() { return session; } }),
+      promptBuilder: new ContextPromptBuilder(),
+      stateStoreFor: () => store,
+      coalescePolicy: { delayMs: 0 },
+      coalesceScheduler: scheduler,
+      turnEndRetryPolicy: { baseDelayMs: 1_000, maxDelayMs: 2_000, maxAttempts: 1 },
+      turnEndRetryScheduler: scheduler,
+      watchdogPolicy: { initTimeoutMs: 60_000 },
+      retryPolicy: { baseDelayMs: 5 },
+    });
+    const config = { agentId, name: agentId, runtime: "codex", model: "default", workspaceDir: root, stateDir: store.paths.root };
+    try {
+      await host.start([config]);
+      const msgA = { message_id: `om_${mode.name}_a`, chat_id: `oc_${mode.name}_a`, content: "a", wake: true };
+      store.appendCanonicalInboxOnce(msgA);
+      assert.equal((await host.deliver(agentId, msgA)).status, "accepted");
+      session.emit({ type: "turn-start", turnId: `${mode.name}-a-0` });
+      session.emit({ type: "turn-end", turnId: `${mode.name}-a-0` });
+      const deadlineA = scheduler.now() + 1_000;
+
+      // 500ms later, Topic B fails to consume and enters backoff due at deadlineA + 500.
+      await scheduler.advance(500);
+      const msgB = { message_id: `om_${mode.name}_b`, chat_id: `oc_${mode.name}_b`, content: "b", wake: true };
+      store.appendCanonicalInboxOnce(msgB);
+      assert.equal((await host.deliver(agentId, msgB)).status, "accepted");
+      session.emit({ type: "turn-start", turnId: `${mode.name}-b-0` });
+      session.emit({ type: "turn-end", turnId: `${mode.name}-b-0` });
+      const deadlineB = scheduler.now() + 1_000;
+
+      // Failure mode triggers only at deadlineA; Topic A backs off by +1000ms while Topic B still fires at deadlineB (+500ms).
+      failing = true;
+      await scheduler.advance(500);
+      assert.equal(attempts.filter((item) => item.at === deadlineA).length, 1, `${mode.name}: at most one attempt at deadlineA`);
+      const rowA1 = store.readJson("runtimeDeliveries", { records: [] }).records.find((r) => r.messageId === msgA.message_id);
+      assert.equal(rowA1?.submitRetryAttempts, 1, `${mode.name}: submitRetryAttempts increments`);
+      assert.equal(rowA1?.turnEndRetryAttempts, 1, `${mode.name}: turnEndRetryAttempts stays unchanged`);
+      assert.equal(Date.parse(rowA1?.retryNotBefore ?? ""), deadlineA + 1_000, `${mode.name}: future non-zero backoff`);
+
+      // Fault clears before deadlineB -> Topic B fires right on schedule at deadlineB.
+      failing = false;
+      await scheduler.advance(500);
+      assert.equal(attempts.filter((item) => item.at === deadlineB).length, 1, `${mode.name}: Topic B fires on schedule`);
+      assert.match(attempts.at(-1).text, new RegExp(`chat:oc_${mode.name}_b`));
+      session.emit({ type: "turn-start", turnId: `${mode.name}-b-1` });
+      store.pollInbox({ target: `chat:oc_${mode.name}_b` });
+      session.emit({ type: "turn-end", turnId: `${mode.name}-b-1` });
+      await new Promise((resolve) => setImmediate(resolve));
+
+      // Topic A still waits for its +1000ms backoff (500ms remaining) and then recovers automatically without any new inbound event.
+      assert.equal(
+        store.readJson("runtimeDeliveries", { records: [] }).records.find((r) => r.messageId === msgA.message_id)?.status,
+        "pending",
+        `${mode.name}: Topic A waits for its backoff deadline`,
+      );
+      await scheduler.advance(500);
+      assert.equal(
+        store.readJson("runtimeDeliveries", { records: [] }).records.find((r) => r.messageId === msgA.message_id)?.status,
+        "accepted",
+        `${mode.name}: Topic A recovers automatically at its backoff deadline`,
+      );
+      assert.match(attempts.at(-1).text, new RegExp(`chat:oc_${mode.name}_a`));
+      assert.deepEqual(store.pollInbox({ target: `chat:oc_${mode.name}_a` }).envelopes.map((r) => r.message_id), [msgA.message_id]);
+    } finally {
+      await host.shutdown(`${mode.name} failure mode test complete`);
+      fs.rmSync(root, { recursive: true, force: true });
+    }
   }
 });
