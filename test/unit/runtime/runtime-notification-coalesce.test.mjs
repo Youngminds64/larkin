@@ -97,6 +97,15 @@ function makeStore(prefix, agentId) {
   return { root, store };
 }
 
+async function waitForCondition(predicate, timeoutMs = 2_000) {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    if (predicate()) return;
+    await new Promise((resolve) => setTimeout(resolve, 10));
+  }
+  assert.ok(predicate(), `condition was not satisfied within ${timeoutMs}ms`);
+}
+
 test("idle same-topic burst coalesces into one wake with live count and one poll drains all rows", async () => {
   const agentId = "cli_coalesceIdleA1";
   const { root, store } = makeStore("larkin-coalesce-idle-", agentId);
@@ -905,5 +914,293 @@ test("standing prompt v39 / v46-card polls all unread messages for the target wi
     assert.doesNotMatch(prompt.content, /inbox poll --target <event_target> --limit 1/);
     assert.match(prompt.content, /has_more.*true/i);
     assert.match(prompt.content, /must not call `larkin inbox check`/);
+  }
+});
+
+test("transport deferral at retry deadline does not reuse the spent deadline and recovers automatically after outage", async () => {
+  const agentId = "cli_coalesceRetryOutageA1";
+  const { root, store } = makeStore("larkin-coalesce-retry-outage-", agentId);
+  const scheduler = new FakeScheduler();
+  const sessions = [];
+  const submissionTimes = [];
+  let outage = false;
+  const host = createRuntimeHost({
+    adapterFor: () => ({
+      id: "orca",
+      capabilities: {},
+      async createSession() {
+        const s = new FakeSession();
+        s.sessionId = `orca-session-${sessions.length + 1}`;
+        s.nextPrompt = (input) => {
+          submissionTimes.push(scheduler.now());
+          if (outage) {
+            return { status: "deferred", inputId: input.inputId, reason: "temporary Orca send failure" };
+          }
+          return { status: "accepted", inputId: input.inputId };
+        };
+        sessions.push(s);
+        return s;
+      },
+    }),
+    promptBuilder: new ContextPromptBuilder(),
+    stateStoreFor: () => store,
+    coalescePolicy: { delayMs: 1_000, maxWaitMs: 5_000 },
+    coalesceScheduler: scheduler,
+    turnEndRetryPolicy: { baseDelayMs: 1_000, maxDelayMs: 2_000, maxAttempts: 1 },
+    turnEndRetryScheduler: scheduler,
+    watchdogPolicy: { initTimeoutMs: 60 },
+    retryPolicy: { baseDelayMs: 5 },
+  });
+  const config = { agentId, name: agentId, runtime: "orca", model: "default", workspaceDir: root, stateDir: store.paths.root };
+  try {
+    await host.start([config]);
+    const env = { message_id: "om_retry_outage_1", chat_id: "oc_retry_outage", content: "hello", wake: true };
+    store.appendCanonicalInboxOnce(env);
+    await host.deliver(agentId, env);
+    await scheduler.advance(1_000);
+    assert.equal(sessions[0].prompts.length, 1);
+
+    // First turn ends without polling -> schedules retry at +1000ms.
+    sessions[0].emit({ type: "turn-start", turnId: "outage-0" });
+    sessions[0].emit({ type: "turn-end", turnId: "outage-0" });
+    const retryDeadline = scheduler.now() + 1_000;
+
+    // Transport outage occurs when the retry deadline fires.
+    outage = true;
+    await scheduler.advance(1_000);
+    assert.deepEqual(submissionTimes.filter((time) => time === retryDeadline), [retryDeadline]);
+    assert.equal(scheduler.pendingCount(), 0, "spent retryNotBefore must not re-arm a 0ms timer");
+    const rowAfterFailure = store.readJson("runtimeDeliveries", { records: [] }).records
+      .find((r) => r.messageId === "om_retry_outage_1");
+    assert.equal(rowAfterFailure?.status, "pending");
+    assert.equal(rowAfterFailure?.retryNotBefore, undefined);
+    assert.equal(rowAfterFailure?.turnEndRetryAttempts, 1);
+
+    // Transport recovers -> init watchdog replaces session and automatically retries.
+    outage = false;
+    await waitForCondition(() => sessions.length >= 2 && sessions[1].prompts.length === 1, 2_000);
+    assert.equal(store.readJson("runtimeDeliveries", { records: [] }).records
+      .find((r) => r.messageId === "om_retry_outage_1")?.status, "accepted");
+
+    // If the recovered turn still does not consume the row, maxAttempts=1 cap remains enforced.
+    sessions[1].emit({ type: "turn-start", turnId: "outage-1" });
+    sessions[1].emit({ type: "turn-end", turnId: "outage-1" });
+    assert.equal(store.readJson("runtimeDeliveries", { records: [] }).records
+      .find((r) => r.messageId === "om_retry_outage_1")?.status, "error");
+  } finally {
+    await host.shutdown("retry outage recovery test complete");
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("transport deferral on one topic preserves another topic's backoff timer across recovery", async () => {
+  const agentId = "cli_coalesceTwoTopicRecoverA1";
+  const { root, store } = makeStore("larkin-coalesce-two-topic-recover-", agentId);
+  const scheduler = new FakeScheduler();
+  const sessions = [];
+  const attempts = [];
+  let outage = false;
+  const host = createRuntimeHost({
+    adapterFor: () => ({
+      id: "orca",
+      capabilities: {},
+      async createSession() {
+        const s = new FakeSession();
+        s.sessionId = `orca-two-recover-${sessions.length + 1}`;
+        s.nextPrompt = (input) => {
+          attempts.push({ at: scheduler.now(), text: input.text, session: s.sessionId });
+          if (outage) return { status: "deferred", inputId: input.inputId, reason: "temporary Orca send failure" };
+          return { status: "accepted", inputId: input.inputId };
+        };
+        sessions.push(s);
+        return s;
+      },
+    }),
+    promptBuilder: new ContextPromptBuilder(),
+    stateStoreFor: () => store,
+    coalescePolicy: { delayMs: 0 },
+    coalesceScheduler: scheduler,
+    turnEndRetryPolicy: { baseDelayMs: 1_000, maxDelayMs: 2_000, maxAttempts: 2 },
+    turnEndRetryScheduler: scheduler,
+    watchdogPolicy: { initTimeoutMs: 60 },
+    retryPolicy: { baseDelayMs: 5 },
+  });
+  const config = { agentId, name: agentId, runtime: "orca", model: "default", workspaceDir: root, stateDir: store.paths.root };
+  try {
+    await host.start([config]);
+    const msgA = { message_id: "om_two_rec_a", chat_id: "oc_two_rec_a", content: "a", wake: true };
+    store.appendCanonicalInboxOnce(msgA);
+    assert.equal((await host.deliver(agentId, msgA)).status, "accepted");
+    sessions[0].emit({ type: "turn-start", turnId: "rec-a-0" });
+    sessions[0].emit({ type: "turn-end", turnId: "rec-a-0" });
+    const deadlineA = scheduler.now() + 1_000;
+
+    // 500ms later, Topic B fails to consume and enters its own 1000ms backoff (due at deadlineA + 500).
+    await scheduler.advance(500);
+    const msgB = { message_id: "om_two_rec_b", chat_id: "oc_two_rec_b", content: "b", wake: true };
+    store.appendCanonicalInboxOnce(msgB);
+    assert.equal((await host.deliver(agentId, msgB)).status, "accepted");
+    sessions[0].emit({ type: "turn-start", turnId: "rec-b-0" });
+    sessions[0].emit({ type: "turn-end", turnId: "rec-b-0" });
+    const deadlineB = scheduler.now() + 1_000;
+    assert.equal(deadlineB - deadlineA, 500);
+
+    // Outage starts before Topic A's deadline.
+    outage = true;
+    await scheduler.advance(500);
+    assert.equal(attempts.filter((item) => item.at === deadlineA).length, 1, "Topic A must attempt only once at deadlineA");
+    assert.equal(scheduler.pendingCount(), 1, "Topic B's future backoff timer must remain scheduled");
+
+    // Outage clears before Topic B's deadline -> watchdog recreates session and recovers Topic A.
+    outage = false;
+    await waitForCondition(() => sessions.length >= 2 && sessions[1].prompts.length === 1, 2_000);
+    assert.match(sessions[1].prompts[0].text, /chat:oc_two_rec_a/);
+    sessions[1].emit({ type: "turn-start", turnId: "rec-a-1" });
+    store.pollInbox({ target: "chat:oc_two_rec_a" });
+    sessions[1].emit({ type: "turn-end", turnId: "rec-a-1" });
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.equal(sessions[1].prompts.length, 1, "Topic B must wait for deadlineB");
+
+    // Advancing to deadlineB fires Topic B cleanly on the recovered session.
+    await scheduler.advance(500);
+    assert.equal(sessions[1].prompts.length, 2);
+    assert.match(sessions[1].prompts[1].text, /chat:oc_two_rec_b/);
+  } finally {
+    await host.shutdown("two topic recover test complete");
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("ongoing outage across two topics' deadlines avoids zero-delay loops and recovers both once healthy", async () => {
+  const agentId = "cli_coalesceTwoTopicOutageA1";
+  const { root, store } = makeStore("larkin-coalesce-two-topic-outage-", agentId);
+  const scheduler = new FakeScheduler();
+  const sessions = [];
+  const attempts = [];
+  let outage = false;
+  const host = createRuntimeHost({
+    adapterFor: () => ({
+      id: "orca",
+      capabilities: {},
+      async createSession() {
+        const s = new FakeSession();
+        s.sessionId = `orca-two-outage-${sessions.length + 1}`;
+        s.nextPrompt = (input) => {
+          attempts.push({ at: scheduler.now(), text: input.text, session: s.sessionId });
+          if (outage) return { status: "deferred", inputId: input.inputId, reason: "temporary Orca send failure" };
+          return { status: "accepted", inputId: input.inputId };
+        };
+        sessions.push(s);
+        return s;
+      },
+    }),
+    promptBuilder: new ContextPromptBuilder(),
+    stateStoreFor: () => store,
+    coalescePolicy: { delayMs: 0 },
+    coalesceScheduler: scheduler,
+    turnEndRetryPolicy: { baseDelayMs: 1_000, maxDelayMs: 2_000, maxAttempts: 2 },
+    turnEndRetryScheduler: scheduler,
+    watchdogPolicy: { initTimeoutMs: 60 },
+    retryPolicy: { baseDelayMs: 5 },
+  });
+  const config = { agentId, name: agentId, runtime: "orca", model: "default", workspaceDir: root, stateDir: store.paths.root };
+  try {
+    await host.start([config]);
+    const msgA = { message_id: "om_two_out_a", chat_id: "oc_two_out_a", content: "a", wake: true };
+    store.appendCanonicalInboxOnce(msgA);
+    assert.equal((await host.deliver(agentId, msgA)).status, "accepted");
+    sessions[0].emit({ type: "turn-start", turnId: "out-a-0" });
+    sessions[0].emit({ type: "turn-end", turnId: "out-a-0" });
+    const deadlineA = scheduler.now() + 1_000;
+
+    await scheduler.advance(500);
+    const msgB = { message_id: "om_two_out_b", chat_id: "oc_two_out_b", content: "b", wake: true };
+    store.appendCanonicalInboxOnce(msgB);
+    assert.equal((await host.deliver(agentId, msgB)).status, "accepted");
+    sessions[0].emit({ type: "turn-start", turnId: "out-b-0" });
+    sessions[0].emit({ type: "turn-end", turnId: "out-b-0" });
+    const deadlineB = scheduler.now() + 1_000;
+
+    // Outage spans BOTH deadlineA and deadlineB.
+    outage = true;
+    await scheduler.advance(500);
+    assert.equal(attempts.filter((item) => item.at === deadlineA).length, 1);
+    assert.match(attempts.at(-1).text, /chat:oc_two_out_a/);
+    assert.equal(scheduler.pendingCount(), 1);
+
+    await scheduler.advance(500);
+    assert.equal(attempts.filter((item) => item.at === deadlineB).length, 1, "Topic B must attempt only once at deadlineB");
+    assert.match(attempts.at(-1).text, /chat:oc_two_out_b/);
+    assert.equal(scheduler.pendingCount(), 0);
+
+    // Outage clears -> watchdog recovers Topic A, and turn-end drains Topic B.
+    outage = false;
+    await waitForCondition(() => sessions.length >= 2 && sessions[1].prompts.length === 1, 2_000);
+    assert.match(sessions[1].prompts[0].text, /chat:oc_two_out_a/);
+    sessions[1].emit({ type: "turn-start", turnId: "out-a-1" });
+    store.pollInbox({ target: "chat:oc_two_out_a" });
+    sessions[1].emit({ type: "turn-end", turnId: "out-a-1" });
+    await waitForCondition(() => sessions[1].prompts.length === 2, 2_000);
+    assert.match(sessions[1].prompts[1].text, /chat:oc_two_out_b/);
+  } finally {
+    await host.shutdown("two topic ongoing outage test complete");
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("coalesce window on a topic with an elapsed retryNotBefore does not trigger a zero-delay retry spin", async () => {
+  const agentId = "cli_coalesceElapsedWindowA1";
+  const { root, store } = makeStore("larkin-coalesce-elapsed-win-", agentId);
+  const session = new FakeSession();
+  const scheduler = new FakeScheduler();
+  const host = createRuntimeHost({
+    adapterFor: () => ({ id: "codex", capabilities: {}, async createSession() { return session; } }),
+    promptBuilder: new ContextPromptBuilder(),
+    stateStoreFor: () => store,
+    coalescePolicy: { delayMs: 3_000, maxWaitMs: 15_000 },
+    coalesceScheduler: scheduler,
+    turnEndRetryPolicy: { baseDelayMs: 1_000, maxDelayMs: 2_000, maxAttempts: 2 },
+    turnEndRetryScheduler: scheduler,
+  });
+  const config = { agentId, name: agentId, runtime: "codex", model: "default", workspaceDir: root, stateDir: store.paths.root };
+  try {
+    await host.start([config]);
+    // Topic C wakes and fails to consume -> retryNotBefore at +1000ms.
+    const msgC1 = { message_id: "om_elap_c1", chat_id: "oc_elap_c", content: "c1", wake: true };
+    store.appendCanonicalInboxOnce(msgC1);
+    await host.deliver(agentId, msgC1);
+    await scheduler.advance(3_000);
+    session.emit({ type: "turn-start", turnId: "elap-c-0" });
+    session.emit({ type: "turn-end", turnId: "elap-c-0" });
+
+    // Use reminder so it starts a turn immediately before Topic C's retry fires.
+    const reminderA = { message_id: "rem_elap_a", kind: "reminder", target: "runtime:reminder", content: "rem" };
+    store.appendCanonicalInboxOnce(reminderA);
+    assert.equal((await host.deliver(agentId, reminderA)).status, "accepted");
+    session.emit({ type: "turn-start", turnId: "elap-a-0" });
+
+    // Advance 1000ms: Topic C's retry timer fires while agent is busy on the reminder and exits.
+    await scheduler.advance(1_000);
+    assert.equal(scheduler.pendingCount(), 0);
+
+    // Now a second message arrives on Topic C -> retryNotBefore is already elapsed so it opens a 3000ms debounce window.
+    const msgC2 = { message_id: "om_elap_c2", chat_id: "oc_elap_c", content: "c2", wake: true };
+    store.appendCanonicalInboxOnce(msgC2);
+    assert.equal((await host.deliver(agentId, msgC2)).status, "deferred");
+    assert.equal(scheduler.pendingCount(), 1);
+
+    // Reminder finishes and consumes its row -> retryPending sees Topic C inside coalesce window and must NOT arm a 0ms retry timer.
+    store.pollInbox({ target: "runtime:reminder" });
+    session.emit({ type: "turn-end", turnId: "elap-a-0" });
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.equal(scheduler.pendingCount(), 1, "only Topic C's coalesce window timer should remain");
+
+    // Advancing 3000ms flushes Topic C once with count = 2.
+    await scheduler.advance(3_000);
+    assert.equal(session.prompts.length, 3);
+    assert.match(session.prompts.at(-1).text, /for chat:oc_elap_c \(2 pending messages\)/);
+  } finally {
+    await host.shutdown("elapsed retry window test complete");
+    fs.rmSync(root, { recursive: true, force: true });
   }
 });

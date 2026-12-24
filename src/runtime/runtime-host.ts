@@ -983,20 +983,40 @@ export function createRuntimeHost(options: {
     turnEndRetryScheduler.clearTimeout(agent.deliveryRetryTimer);
     agent.deliveryRetryTimer = null;
   };
+  const pendingRetryDeadlineMs = (
+    agent: ManagedAgent,
+    record: DeliveryRecord,
+    nowMs: number,
+    futureOnly = false,
+  ): number | null => {
+    if (record.status !== "pending" || !record.retryNotBefore) return null;
+    const at = Date.parse(record.retryNotBefore);
+    if (!Number.isFinite(at)) return null;
+    if (futureOnly && at <= nowMs) return null;
+    if (isCoalesceableRecord(record) && record.target) {
+      if (agent.coalesceWindows.has(record.target)) return null;
+      if (hasInFlightCoalesceableForTarget(agent, record.target, record.deliveryId)) return null;
+      if (at <= nowMs && hasDeferredBackoffForTarget(agent, record.target)) return null;
+    }
+    return at;
+  };
   function clearPendingRetryTimerWhenIdle(agent: ManagedAgent): void {
     if (!agent.deliveryRetryTimer) return;
-    if ([...agent.records.values()].some((record) => record.status === "pending" && record.retryNotBefore)) return;
+    const nowMs = turnEndRetryScheduler.now();
+    if ([...agent.records.values()].some((record) => pendingRetryDeadlineMs(agent, record, nowMs) !== null)) return;
     clearDeliveryRetryTimer(agent);
   }
-  const schedulePendingRetry = (agent: ManagedAgent): void => {
+  const schedulePendingRetry = (agent: ManagedAgent, scheduleOptions?: { futureOnly?: boolean }): void => {
     if (agent.stopped || agent.deliveryRetryTimer) return;
-    const next = [...agent.records.values()]
-      .filter((record) => record.status === "pending" && record.retryNotBefore)
-      .map((record) => Date.parse(record.retryNotBefore!))
-      .filter((at) => Number.isFinite(at))
-      .sort((left, right) => left - right)[0];
-    if (next === undefined) return;
-    const delay = Math.max(0, next - turnEndRetryScheduler.now());
+    const nowMs = turnEndRetryScheduler.now();
+    const futureOnly = scheduleOptions?.futureOnly === true;
+    let next = Number.POSITIVE_INFINITY;
+    for (const record of agent.records.values()) {
+      const at = pendingRetryDeadlineMs(agent, record, nowMs, futureOnly);
+      if (at !== null && at < next) next = at;
+    }
+    if (!Number.isFinite(next)) return;
+    const delay = Math.max(0, next - nowMs);
     agent.deliveryRetryTimer = turnEndRetryScheduler.setTimeout(() => {
       agent.deliveryRetryTimer = null;
       if (agent.stopped) return;
@@ -1341,6 +1361,7 @@ export function createRuntimeHost(options: {
         if (!busy) agent.busy = false;
         return { status: "deferred", deliveryId: record.deliveryId, reason: "runtime Agent is stopped" };
       }
+      delete record.retryNotBefore;
       const submittingRecord = setRecord(agent, record, "submitting");
       if (submittingRecord.status === "consumed") {
         if (!busy) {
@@ -1396,7 +1417,7 @@ export function createRuntimeHost(options: {
     if (agent.stopped) return;
     if (hasInFlightCoalesceableForTarget(agent, target)) return;
     if (hasDeferredBackoffForTarget(agent, target)) {
-      schedulePendingRetry(agent);
+      schedulePendingRetry(agent, { futureOnly: true });
       return;
     }
     if (!agent.session || agent.starting) {
@@ -1475,22 +1496,36 @@ export function createRuntimeHost(options: {
     const selectNextPending = (): DeliveryRecord | undefined => {
       const submittingRecord = [...agent.records.values()].find((candidate) => candidate.status === "submitting");
       if (submittingRecord) return submittingRecord;
+      let fallback: DeliveryRecord | undefined;
+      let dueRetryRecord: DeliveryRecord | undefined;
+      let dueRetryAt = Number.POSITIVE_INFINITY;
       for (const candidate of agent.records.values()) {
         if (candidate.status !== "pending" || !isRetryDue(candidate)) continue;
+        let selected: DeliveryRecord = candidate;
         if (isCoalesceableRecord(candidate) && candidate.target) {
           if (agent.coalesceWindows.has(candidate.target)) continue;
           if (hasInFlightCoalesceableForTarget(agent, candidate.target, candidate.deliveryId)) continue;
           if (hasDeferredBackoffForTarget(agent, candidate.target)) continue;
-          return pickCoalesceLeader(agent, candidate.target) ?? candidate;
+          selected = pickCoalesceLeader(agent, candidate.target) ?? candidate;
         }
-        return candidate;
+        const retryAt = selected.retryNotBefore ? Date.parse(selected.retryNotBefore) : Number.NaN;
+        if (Number.isFinite(retryAt)) {
+          if (retryAt < dueRetryAt) {
+            dueRetryAt = retryAt;
+            dueRetryRecord = selected;
+          }
+          continue;
+        }
+        if (!fallback) fallback = selected;
       }
-      return undefined;
+      return dueRetryRecord ?? fallback;
     };
     const record = selectNextPending();
     if (record) {
-      await submit(agent, record, false);
-      if (!agent.stopped) schedulePendingRetry(agent);
+      const receipt = await submit(agent, record, false);
+      if (!agent.stopped && !agent.retryAfterSubmit) {
+        schedulePendingRetry(agent, { futureOnly: receipt.status === "deferred" || agent.busy });
+      }
     } else schedulePendingRetry(agent);
     })();
     agent.retryPendingInFlight = run;
@@ -2811,7 +2846,7 @@ export function createRuntimeHost(options: {
           reconcileAbsentCanonical(agent, agent.records.get(deliveryId) ?? persistedRecord);
           const current = agent.records.get(deliveryId) ?? persistedRecord;
           if (current.status === "consumed") return { status: "accepted", deliveryId };
-          schedulePendingRetry(agent);
+          schedulePendingRetry(agent, { futureOnly: true });
           const reason = `coalesced with deferred retry backoff for ${target}`;
           emit({ type: "delivery", agentId, deliveryId, messageId, status: "deferred", reason });
           return { status: "deferred", deliveryId, reason };
