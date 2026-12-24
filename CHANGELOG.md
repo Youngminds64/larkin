@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.5.57
+
+Coalesces burst inbound IM notifications per target and lets Agents drain all unread messages for that target in one poll.
+
+- **Per-target notification coalescing (`RuntimeHost`).** Ordinary inbound chat and thread messages (`chat:*` and `thread:*` without a synthetic `kind` or prefix) now coalesce at the notification layer while keeping every Inbox message and delivery ledger record independent. If a target already has an in-flight (`submitting` or `accepted`) notification, additional messages for that same target are recorded as `pending` without emitting duplicate `wake` or `inbox_update` notices. When no notification is in flight, a configurable sliding debounce window (`delayMs = 3000`, capped by `maxWaitMs = 15000`, configurable via top-level `notificationCoalesce` in `config.json` or `LARKIN_NOTIFICATION_COALESCE_DELAY_MS` / `LARKIN_NOTIFICATION_COALESCE_MAX_WAIT_MS`) batches rapid bursts such as text plus multiple images into a single notification carrying the live pending count for that target. Reminders, card interactions, document comments, and startup redeliveries remain immediate and uncoalesced.
+- **Full-batch target polling (`ContextPromptBuilder`).** Updates the standing prompt's canonical first-poll command from `larkin inbox poll --target <event_target> --limit 1` to `larkin inbox poll --target <event_target>` so the Agent retrieves all unread messages for the notified target in one call (polling again only when `has_more` is `true`). Standing prompt `larkin-standing-v39`, card mode `larkin-standing-v46-card`.
+- **Safe recovery and bounded retries.** Partial polls, submission failures, restarts during a debounce window, and turn-end redeliveries preserve zero-loss delivery while sharing per-target retry backoff and retry-exhaustion bounds so bursts cannot multiply turn-end redelivery attempts.
+
 ## 0.5.56
 
 Hardens Feishu permanent credential classification, supervisor active-uptime accounting across macOS sleep, and hot-attach pre-activation keepalive handling.

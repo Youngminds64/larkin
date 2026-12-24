@@ -8,7 +8,7 @@ import { createNativeRuntimeAdapter } from "../runtime/runtime-adapters.js";
 import { createRuntimeHost, type RuntimeHost } from "../runtime/runtime-host.js";
 import { createAgentStateStore } from "../agent/agent-state-store.js";
 import {
-  loadConfig, markConfigApplied, runtimeConfigSignature,
+  loadConfig, markConfigApplied, resolveNotificationCoalescePolicy, runtimeConfigSignature,
   withConfigMutationLock, withConfigMutationLockAsync,
 } from "../platform/config.js";
 import { traceProcessBoundary } from "../platform/process-boundary-trace.js";
@@ -138,10 +138,14 @@ export async function main(env: NodeJS.ProcessEnv = process.env, overrides: {
   if (!channelPackage && env.LARKIN_FEISHU_DRYRUN === "1" && env.LARKIN_TEST_CHANNEL_MODULE) {
     channelPackage = await import(pathToFileURL(path.resolve(env.LARKIN_TEST_CHANNEL_MODULE)).href) as HostShellOptions["channelPackage"];
   }
+  if (!env.LARKIN_HOME || !env.LARKIN_CONFIG_DIR) throw new Error("LARKIN_HOME/LARKIN_CONFIG_DIR required");
+  if (!env.LARKIN_CONTROL_AUTHORIZATION) throw new Error("LARKIN_CONTROL_AUTHORIZATION required");
+  const loaded = loadConfig(env);
   const adapters = new Map<string, ReturnType<typeof createNativeRuntimeAdapter>>();
   env.LARKIN_DAEMON_EPOCH ||= new Date().toISOString();
   const runtimeHost = overrides.runtimeHost ?? createRuntimeHost({
     promptBuilder: new ContextPromptBuilder({ replyMode: replyModeFromEnv(env) }),
+    coalescePolicy: resolveNotificationCoalescePolicy({ env, config: loaded.config.notificationCoalesce }),
     stateStoreFor(agentId) {
       if (!env.LARKIN_HOME) throw new Error("LARKIN_HOME is required for Runtime delivery state");
       return createAgentStateStore(env.LARKIN_HOME, agentId);
@@ -173,9 +177,6 @@ export async function main(env: NodeJS.ProcessEnv = process.env, overrides: {
     },
     telemetry,
   });
-  if (!env.LARKIN_HOME || !env.LARKIN_CONFIG_DIR) throw new Error("LARKIN_HOME/LARKIN_CONFIG_DIR required");
-  if (!env.LARKIN_CONTROL_AUTHORIZATION) throw new Error("LARKIN_CONTROL_AUTHORIZATION required");
-  const loaded = loadConfig(env);
   for (const agent of Object.values(loaded.config.agents)) traceProcessBoundary(env, "daemon:config-loaded", { configDir: loaded.configDir, agentId: agent.agentId, targetDir: path.join(loaded.configDir, "providers", "pi", agent.agentId) });
   controlServer = createAgentControlServer({
     larkinHome: env.LARKIN_HOME,

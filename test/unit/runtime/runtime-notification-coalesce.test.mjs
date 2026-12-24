@@ -1,0 +1,668 @@
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { test } from "bun:test";
+import { createAgentStateStore } from "../../../dist/agent/agent-state-store.mjs";
+import {
+  ContextPromptBuilder,
+  LARKIN_CARD_STANDING_PROMPT_VERSION,
+  LARKIN_STANDING_PROMPT_VERSION,
+} from "../../../dist/agent/context-prompt.mjs";
+import {
+  DEFAULT_NOTIFICATION_COALESCE_DELAY_MS,
+  DEFAULT_NOTIFICATION_COALESCE_MAX_WAIT_MS,
+  loadConfig,
+  mutateConfig,
+  normalizeConfig,
+  resolveNotificationCoalescePolicy,
+  toStored,
+} from "../../../dist/platform/config.mjs";
+import { createRuntimeHost } from "../../../dist/runtime/runtime-host.mjs";
+
+class FakeSession {
+  sessionId = "coalesce-session-1";
+  listeners = new Set();
+  prompts = [];
+  steers = [];
+  cancels = [];
+  closes = [];
+  nextPrompt = null;
+  nextBusy = null;
+  subscribe(fn) {
+    this.listeners.add(fn);
+    return () => this.listeners.delete(fn);
+  }
+  emit(event) {
+    for (const fn of this.listeners) fn(event);
+  }
+  async prompt(input) {
+    this.prompts.push(structuredClone(input));
+    if (typeof this.nextPrompt === "function") return this.nextPrompt(input);
+    return this.nextPrompt ?? { status: "accepted", inputId: input.inputId };
+  }
+  async busyInput(input) {
+    this.steers.push(structuredClone(input));
+    if (typeof this.nextBusy === "function") return this.nextBusy(input);
+    return this.nextBusy ?? { status: "accepted", inputId: input.inputId };
+  }
+  async cancel(reason) {
+    this.cancels.push(reason);
+  }
+  async close(reason) {
+    this.closes.push(reason);
+  }
+}
+
+class FakeScheduler {
+  nowMs = Date.parse("2026-01-01T00:00:00.000Z");
+  nextId = 1;
+  timers = new Map();
+  cleared = [];
+
+  now = () => this.nowMs;
+  setTimeout = (callback, delayMs) => {
+    const id = this.nextId++;
+    this.timers.set(id, { callback, dueAt: this.nowMs + delayMs });
+    return id;
+  };
+  clearTimeout = (id) => {
+    if (this.timers.delete(id)) this.cleared.push(id);
+  };
+  pendingCount() {
+    return this.timers.size;
+  }
+  async advance(delayMs) {
+    this.nowMs += delayMs;
+    for (;;) {
+      const due = [...this.timers.entries()]
+        .filter(([, timer]) => timer.dueAt <= this.nowMs)
+        .sort((left, right) => left[1].dueAt - right[1].dueAt);
+      if (!due.length) break;
+      const [id, timer] = due[0];
+      this.timers.delete(id);
+      timer.callback();
+      await new Promise((resolve) => setImmediate(resolve));
+    }
+    await new Promise((resolve) => setImmediate(resolve));
+  }
+}
+
+function makeStore(prefix, agentId) {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), prefix));
+  const store = createAgentStateStore(root, agentId, {
+    inspectProcess: (pid) => ({ ok: true, dead: false, startToken: `test-${pid}` }),
+  });
+  return { root, store };
+}
+
+test("idle same-topic burst coalesces into one wake with live count and one poll drains all rows", async () => {
+  const agentId = "cli_coalesceIdleA1";
+  const { root, store } = makeStore("larkin-coalesce-idle-", agentId);
+  const session = new FakeSession();
+  const scheduler = new FakeScheduler();
+  const host = createRuntimeHost({
+    adapterFor: () => ({ id: "codex", capabilities: {}, async createSession() { return session; } }),
+    promptBuilder: new ContextPromptBuilder(),
+    stateStoreFor: () => store,
+    coalescePolicy: { delayMs: 3_000, maxWaitMs: 15_000 },
+    coalesceScheduler: scheduler,
+  });
+  const target = "thread:oc_group_1:omt_topic_1";
+  try {
+    await host.start([{ agentId, name: agentId, runtime: "codex", model: "default", workspaceDir: root, stateDir: store.paths.root }]);
+
+    const burst = [
+      { message_id: "om_burst_1", target, chat_id: "oc_group_1", thread_id: "omt_topic_1", sender_id: "ou_u1", content: "caption", wake: true },
+      { message_id: "om_burst_2", target, chat_id: "oc_group_1", thread_id: "omt_topic_1", sender_id: "ou_u1", content: "[image 1]", wake: true },
+      { message_id: "om_burst_3", target, chat_id: "oc_group_1", thread_id: "omt_topic_1", sender_id: "ou_u2", content: "[image 2]", wake: true },
+    ];
+    store.appendNdjson("inbox", burst[0]);
+    const r1 = await host.deliver(agentId, burst[0]);
+    assert.equal(r1.status, "deferred");
+    assert.equal(session.prompts.length, 0);
+
+    await scheduler.advance(1_000);
+    store.appendNdjson("inbox", burst[1]);
+    const r2 = await host.deliver(agentId, burst[1]);
+    assert.equal(r2.status, "deferred");
+
+    await scheduler.advance(1_000);
+    store.appendNdjson("inbox", burst[2]);
+    const r3 = await host.deliver(agentId, burst[2]);
+    assert.equal(r3.status, "deferred");
+
+    // 2s after last message: still inside the 3s sliding window.
+    await scheduler.advance(2_999);
+    assert.equal(session.prompts.length, 0);
+
+    // 3s after last message: exactly one wake fires with count = 3.
+    await scheduler.advance(1);
+    assert.equal(session.prompts.length, 1);
+    assert.equal(session.steers.length, 0);
+    assert.equal(session.prompts[0].kind, "wake");
+    assert.match(session.prompts[0].text, /for thread:oc_group_1:omt_topic_1 \(3 pending messages\)/);
+
+    // All three messages stay independent in the Inbox and one poll drains and consumes all three.
+    const polled = store.pollInbox({ target });
+    assert.deepEqual(polled.envelopes.map((row) => row.message_id), ["om_burst_1", "om_burst_2", "om_burst_3"]);
+    assert.deepEqual(polled.envelopes.map((row) => row.sender_id), ["ou_u1", "ou_u1", "ou_u2"]);
+    assert.equal(polled.pendingCount, 0);
+    const ledger = store.readJson("runtimeDeliveries", { records: [] }).records;
+    assert.deepEqual(Object.fromEntries(ledger.map((r) => [r.messageId, r.status])), {
+      om_burst_1: "consumed",
+      om_burst_2: "consumed",
+      om_burst_3: "consumed",
+    });
+  } finally {
+    await host.shutdown("idle burst test complete");
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("continuous arrivals flush at the hard maxWaitMs ceiling instead of delaying forever", async () => {
+  const agentId = "cli_coalesceCapA1";
+  const { root, store } = makeStore("larkin-coalesce-cap-", agentId);
+  const session = new FakeSession();
+  const scheduler = new FakeScheduler();
+  const host = createRuntimeHost({
+    adapterFor: () => ({ id: "codex", capabilities: {}, async createSession() { return session; } }),
+    promptBuilder: new ContextPromptBuilder(),
+    stateStoreFor: () => store,
+    coalescePolicy: { delayMs: 3_000, maxWaitMs: 10_000 },
+    coalesceScheduler: scheduler,
+  });
+  const target = "chat:oc_dm_stream";
+  try {
+    await host.start([{ agentId, name: agentId, runtime: "codex", model: "default", workspaceDir: root, stateDir: store.paths.root }]);
+
+    // Deliver a message every 2s from t=0 to t=8s (5 messages total).
+    for (let i = 0; i < 5; i += 1) {
+      if (i > 0) await scheduler.advance(2_000);
+      const envelope = { message_id: `om_cap_${i + 1}`, chat_id: "oc_dm_stream", content: `msg ${i + 1}`, wake: true };
+      store.appendNdjson("inbox", envelope);
+      const receipt = await host.deliver(agentId, envelope);
+      assert.equal(receipt.status, "deferred");
+      assert.equal(session.prompts.length, 0);
+    }
+
+    // At t=9s another arrival cannot push the deadline past t=10s.
+    await scheduler.advance(1_000);
+    const sixth = { message_id: "om_cap_6", chat_id: "oc_dm_stream", content: "msg 6", wake: true };
+    store.appendNdjson("inbox", sixth);
+    await host.deliver(agentId, sixth);
+    assert.equal(session.prompts.length, 0);
+
+    // At t=10s (hard cap) the single wake fires with count = 6.
+    await scheduler.advance(1_000);
+    assert.equal(session.prompts.length, 1);
+    assert.match(session.prompts[0].text, /for chat:oc_dm_stream \(6 pending messages\)/);
+  } finally {
+    await host.shutdown("hard ceiling test complete");
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("busy coalescing suppresses duplicate steers, batches post-poll bursts into one inbox_update, and respects unexpired windows at turn-end", async () => {
+  const agentId = "cli_coalesceBusyA1";
+  const { root, store } = makeStore("larkin-coalesce-busy-", agentId);
+  const session = new FakeSession();
+  const scheduler = new FakeScheduler();
+  const host = createRuntimeHost({
+    adapterFor: () => ({ id: "codex", capabilities: {}, async createSession() { return session; } }),
+    promptBuilder: new ContextPromptBuilder(),
+    stateStoreFor: () => store,
+    coalescePolicy: { delayMs: 2_000, maxWaitMs: 10_000 },
+    coalesceScheduler: scheduler,
+    turnEndRetryPolicy: { baseDelayMs: 500, maxDelayMs: 500, maxAttempts: 3 },
+    turnEndRetryScheduler: scheduler,
+  });
+  const targetA = "chat:oc_busy_a";
+  const targetB = "chat:oc_busy_b";
+  try {
+    await host.start([{ agentId, name: agentId, runtime: "codex", model: "default", workspaceDir: root, stateDir: store.paths.root }]);
+
+    // 1. Target A wakes and enters an active turn.
+    const a1 = { message_id: "om_busy_a1", chat_id: "oc_busy_a", content: "a1", wake: true };
+    store.appendNdjson("inbox", a1);
+    await host.deliver(agentId, a1);
+    await scheduler.advance(2_000);
+    assert.equal(session.prompts.length, 1);
+    session.emit({ type: "turn-start", turnId: "t1" });
+
+    // 2. While a1 is still unconsumed, a2 and a3 arrive on target A -> suppressed (no busyInput).
+    for (const id of ["om_busy_a2", "om_busy_a3"]) {
+      const env = { message_id: id, chat_id: "oc_busy_a", content: id, wake: true };
+      store.appendNdjson("inbox", env);
+      const r = await host.deliver(agentId, env);
+      assert.equal(r.status, "deferred");
+      assert.match(r.reason, /coalesced with in-flight notification/);
+    }
+    await scheduler.advance(5_000);
+    assert.equal(session.steers.length, 0);
+
+    // 3. Agent polls all 3 messages from target A while still in turn t1.
+    assert.deepEqual(store.pollInbox({ target: targetA }).envelopes.map((e) => e.message_id), ["om_busy_a1", "om_busy_a2", "om_busy_a3"]);
+
+    // 4. Now a fresh burst (a4, a5) arrives on target A while still busy -> debounced, then ONE inbox_update with count = 2.
+    const a4 = { message_id: "om_busy_a4", chat_id: "oc_busy_a", content: "a4", wake: true };
+    const a5 = { message_id: "om_busy_a5", chat_id: "oc_busy_a", content: "a5", wake: true };
+    store.appendNdjson("inbox", a4);
+    await host.deliver(agentId, a4);
+    await scheduler.advance(1_000);
+    store.appendNdjson("inbox", a5);
+    await host.deliver(agentId, a5);
+    assert.equal(session.steers.length, 0);
+    await scheduler.advance(2_000);
+    assert.equal(session.steers.length, 1);
+    assert.equal(session.steers[0].kind, "inbox_update");
+    assert.match(session.steers[0].text, /for chat:oc_busy_a \(2 pending messages\)/);
+
+    // 5. Meanwhile target B receives b1 while busy, entering its 2s window, and turn t1 ends before b1's window expires.
+    store.pollInbox({ target: targetA }); // consume a4/a5 before turn-end
+    const b1 = { message_id: "om_busy_b1", chat_id: "oc_busy_b", content: "b1", wake: true };
+    store.appendNdjson("inbox", b1);
+    await host.deliver(agentId, b1);
+    await scheduler.advance(500);
+    session.emit({ type: "turn-end", turnId: "t1" });
+    await new Promise((resolve) => setImmediate(resolve));
+    // Unexpired debounce window for target B must NOT be preempted by turn-end retryPending.
+    assert.equal(session.prompts.length, 1);
+
+    // b2 arrives during the remaining debounce window -> merged into a single wake for target B with count = 2.
+    const b2 = { message_id: "om_busy_b2", chat_id: "oc_busy_b", content: "b2", wake: true };
+    store.appendNdjson("inbox", b2);
+    await host.deliver(agentId, b2);
+    await scheduler.advance(2_000);
+    assert.equal(session.prompts.length, 2);
+    assert.equal(session.prompts[1].kind, "wake");
+    assert.match(session.prompts[1].text, /for chat:oc_busy_b \(2 pending messages\)/);
+  } finally {
+    await host.shutdown("busy coalesce test complete");
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("distinct chats and distinct threads keep independent debounce timers and notifications", async () => {
+  const agentId = "cli_coalesceDistinctA1";
+  const { root, store } = makeStore("larkin-coalesce-distinct-", agentId);
+  const session = new FakeSession();
+  const scheduler = new FakeScheduler();
+  const host = createRuntimeHost({
+    adapterFor: () => ({ id: "codex", capabilities: {}, async createSession() { return session; } }),
+    promptBuilder: new ContextPromptBuilder(),
+    stateStoreFor: () => store,
+    coalescePolicy: { delayMs: 2_000, maxWaitMs: 10_000 },
+    coalesceScheduler: scheduler,
+  });
+  try {
+    await host.start([{ agentId, name: agentId, runtime: "codex", model: "default", workspaceDir: root, stateDir: store.paths.root }]);
+
+    const mChatA = { message_id: "om_da", chat_id: "oc_a", content: "chat A", wake: true };
+    const mChatB = { message_id: "om_db", chat_id: "oc_b", content: "chat B", wake: true };
+    const mThread1 = { message_id: "om_t1", chat_id: "oc_a", thread_id: "omt_1", content: "thread 1", wake: true };
+    const mThread2 = { message_id: "om_t2", chat_id: "oc_a", thread_id: "omt_2", content: "thread 2", wake: true };
+
+    store.appendNdjson("inbox", mChatA);
+    await host.deliver(agentId, mChatA);
+    await scheduler.advance(500);
+    store.appendNdjson("inbox", mChatB);
+    await host.deliver(agentId, mChatB);
+    await scheduler.advance(500);
+    store.appendNdjson("inbox", mThread1);
+    await host.deliver(agentId, mThread1);
+    await scheduler.advance(500);
+    store.appendNdjson("inbox", mThread2);
+    await host.deliver(agentId, mThread2);
+
+    // At t=2000ms: chat:oc_a fires as wake.
+    await scheduler.advance(500);
+    assert.equal(session.prompts.length, 1);
+    assert.match(session.prompts[0].text, /for chat:oc_a \(1 pending message\)/);
+
+    // At t=2500ms, 3000ms, 3500ms: the other three targets fire independently as busyInput (since chat:oc_a opened the turn).
+    await scheduler.advance(500);
+    await scheduler.advance(500);
+    await scheduler.advance(500);
+    assert.equal(session.steers.length, 3);
+    assert.match(session.steers[0].text, /for chat:oc_b \(1 pending message\)/);
+    assert.match(session.steers[1].text, /for thread:oc_a:omt_1 \(1 pending message\)/);
+    assert.match(session.steers[2].text, /for thread:oc_a:omt_2 \(1 pending message\)/);
+  } finally {
+    await host.shutdown("distinct targets test complete");
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("concurrent full poll and partial poll races never lose messages or emit duplicate notices", async () => {
+  const agentId = "cli_coalesceRaceA1";
+  const { root, store } = makeStore("larkin-coalesce-race-", agentId);
+  const session = new FakeSession();
+  const scheduler = new FakeScheduler();
+  const host = createRuntimeHost({
+    adapterFor: () => ({ id: "codex", capabilities: {}, async createSession() { return session; } }),
+    promptBuilder: new ContextPromptBuilder(),
+    stateStoreFor: () => store,
+    coalescePolicy: { delayMs: 0 },
+    coalesceScheduler: scheduler,
+  });
+  const target = "chat:oc_race";
+  try {
+    await host.start([{ agentId, name: agentId, runtime: "codex", model: "default", workspaceDir: root, stateDir: store.paths.root }]);
+
+    // Case A: m1 arrives and is accepted; m2 is appended and polled together with m1 BEFORE deliver(m2) runs.
+    const m1 = { message_id: "om_race_1", chat_id: "oc_race", content: "1", wake: true };
+    store.appendNdjson("inbox", m1);
+    assert.equal((await host.deliver(agentId, m1)).status, "accepted");
+    session.emit({ type: "turn-start", turnId: "t-race-1" });
+
+    const m2 = { message_id: "om_race_2", chat_id: "oc_race", content: "2", wake: true };
+    store.appendNdjson("inbox", m2);
+    assert.deepEqual(store.pollInbox({ target }).envelopes.map((r) => r.message_id), ["om_race_1", "om_race_2"]);
+    // deliver(m2) reconciles absent canonical row directly to consumed without sending a redundant notice.
+    const r2 = await host.deliver(agentId, m2);
+    assert.equal(r2.status, "accepted");
+    assert.equal(session.steers.length, 0);
+    session.emit({ type: "turn-end", turnId: "t-race-1" });
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.equal(session.prompts.length, 1);
+
+    // Case B: m3, m4, m5 arrive; only m3 is notified; partial poll (limit=1) drains m3 while m4 & m5 remain.
+    for (const id of ["om_race_3", "om_race_4", "om_race_5"]) {
+      const env = { message_id: id, chat_id: "oc_race", content: id, wake: true };
+      store.appendNdjson("inbox", env);
+      await host.deliver(agentId, env);
+    }
+    assert.equal(session.prompts.length, 2);
+    assert.equal(session.steers.length, 0);
+    session.emit({ type: "turn-start", turnId: "t-race-2" });
+    assert.deepEqual(store.pollInbox({ target, limit: 1 }).envelopes.map((r) => r.message_id), ["om_race_3"]);
+    session.emit({ type: "turn-end", turnId: "t-race-2" });
+    await new Promise((resolve) => setImmediate(resolve));
+    // Remaining m4 & m5 trigger one fresh wake with count = 2.
+    assert.equal(session.prompts.length, 3);
+    assert.match(session.prompts[2].text, /for chat:oc_race \(2 pending messages\)/);
+    assert.deepEqual(store.pollInbox({ target }).envelopes.map((r) => r.message_id), ["om_race_4", "om_race_5"]);
+  } finally {
+    await host.shutdown("race test complete");
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("restart recovers debounced/coalesced bursts as one wake per target, and turn-end backoff & exhaustion stay bounded", async () => {
+  const agentId = "cli_coalesceRecoverA1";
+  const { root, store } = makeStore("larkin-coalesce-recover-", agentId);
+  const firstSession = new FakeSession();
+  const firstScheduler = new FakeScheduler();
+  const host1 = createRuntimeHost({
+    adapterFor: () => ({ id: "codex", capabilities: {}, async createSession() { return firstSession; } }),
+    promptBuilder: new ContextPromptBuilder(),
+    stateStoreFor: () => store,
+    coalescePolicy: { delayMs: 5_000, maxWaitMs: 15_000 },
+    coalesceScheduler: firstScheduler,
+  });
+  const config = { agentId, name: agentId, runtime: "codex", model: "default", workspaceDir: root, stateDir: store.paths.root };
+  try {
+    await host1.start([config]);
+    for (const id of ["om_rec_1", "om_rec_2", "om_rec_3"]) {
+      const env = { message_id: id, chat_id: "oc_rec", content: id, wake: true };
+      store.appendNdjson("inbox", env);
+      assert.equal((await host1.deliver(agentId, env)).status, "deferred");
+    }
+    assert.equal(firstScheduler.pendingCount(), 1);
+    assert.equal(firstSession.prompts.length, 0);
+    // Stop before debounce expires; timer must be cleaned up cleanly.
+    await host1.stop(agentId, "simulated restart");
+    assert.equal(firstScheduler.pendingCount(), 0);
+
+    // Restart with a deterministic retry scheduler.
+    const secondSession = new FakeSession();
+    const retryScheduler = new FakeScheduler();
+    const events = [];
+    const host2 = createRuntimeHost({
+      adapterFor: () => ({ id: "codex", capabilities: {}, async createSession() { return secondSession; } }),
+      promptBuilder: new ContextPromptBuilder(),
+      stateStoreFor: () => store,
+      coalescePolicy: { delayMs: 5_000, maxWaitMs: 15_000 },
+      coalesceScheduler: retryScheduler,
+      turnEndRetryPolicy: { baseDelayMs: 1_000, maxDelayMs: 4_000, maxAttempts: 2 },
+      turnEndRetryScheduler: retryScheduler,
+    });
+    host2.subscribe((event) => events.push(event));
+    try {
+      await host2.start([config]);
+      // Startup retryPending coalesces all 3 persisted pending records into ONE wake with count = 3.
+      assert.equal(secondSession.prompts.length, 1);
+      assert.match(secondSession.prompts[0].text, /for chat:oc_rec \(3 pending messages\)/);
+
+      // Turn 1 ends without polling -> attempt 1 backoff (1000ms). Must NOT bypass backoff via om_rec_2/om_rec_3!
+      secondSession.emit({ type: "turn-start", turnId: "rec-1" });
+      secondSession.emit({ type: "turn-end", turnId: "rec-1" });
+      await new Promise((resolve) => setImmediate(resolve));
+      assert.equal(secondSession.prompts.length, 1, "sibling pending records must not bypass target retry backoff");
+
+      // Advance 999ms: still waiting for backoff.
+      await retryScheduler.advance(999);
+      assert.equal(secondSession.prompts.length, 1);
+
+      // Advance 1ms (1000ms total): retry #1 fires once with count = 3.
+      await retryScheduler.advance(1);
+      assert.equal(secondSession.prompts.length, 2);
+      assert.match(secondSession.prompts[1].text, /for chat:oc_rec \(3 pending messages\)/);
+
+      // Turn 2 ends without polling -> attempt 2 backoff (2000ms).
+      secondSession.emit({ type: "turn-start", turnId: "rec-2" });
+      secondSession.emit({ type: "turn-end", turnId: "rec-2" });
+      await retryScheduler.advance(2_000);
+      assert.equal(secondSession.prompts.length, 3);
+
+      // Turn 3 ends without polling -> maxAttempts (2) exhausted! All 3 records in the batch become error, no 3*N storm!
+      secondSession.emit({ type: "turn-start", turnId: "rec-3" });
+      secondSession.emit({ type: "turn-end", turnId: "rec-3" });
+      await retryScheduler.advance(10_000);
+      assert.equal(secondSession.prompts.length, 3, "exhaustion must not cycle through sibling records for 3*N attempts");
+      const ledger = store.readJson("runtimeDeliveries", { records: [] }).records;
+      assert.deepEqual(Object.fromEntries(ledger.map((r) => [r.messageId, r.status])), {
+        om_rec_1: "error",
+        om_rec_2: "error",
+        om_rec_3: "error",
+      });
+      assert.ok(ledger.every((r) => /turn-end redelivery exhausted after 2 attempts/.test(r.reason || "")));
+      assert.equal(events.filter((e) => e.type === "delivery" && e.status === "error").length, 3);
+    } finally {
+      await host2.shutdown("restart recovery test complete");
+    }
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("submission failure leaves target unwedged and retries with updated live count", async () => {
+  const agentId = "cli_coalesceFailA1";
+  const { root, store } = makeStore("larkin-coalesce-fail-", agentId);
+  const session = new FakeSession();
+  const scheduler = new FakeScheduler();
+  let failOnce = true;
+  session.nextPrompt = async (input) => {
+    if (failOnce) {
+      failOnce = false;
+      throw new Error("transient transport failure");
+    }
+    return { status: "accepted", inputId: input.inputId };
+  };
+  const host = createRuntimeHost({
+    adapterFor: () => ({ id: "codex", capabilities: {}, async createSession() { return session; } }),
+    promptBuilder: new ContextPromptBuilder(),
+    stateStoreFor: () => store,
+    coalescePolicy: { delayMs: 1_000, maxWaitMs: 5_000 },
+    coalesceScheduler: scheduler,
+  });
+  try {
+    await host.start([{ agentId, name: agentId, runtime: "codex", model: "default", workspaceDir: root, stateDir: store.paths.root }]);
+    const m1 = { message_id: "om_fail_1", chat_id: "oc_fail", content: "1", wake: true };
+    store.appendNdjson("inbox", m1);
+    await host.deliver(agentId, m1);
+    await scheduler.advance(1_000);
+    assert.equal(session.prompts.length, 1);
+
+    // m2 arrives after the failed attempt -> target is NOT wedged, window fires with count = 2 and succeeds.
+    const m2 = { message_id: "om_fail_2", chat_id: "oc_fail", content: "2", wake: true };
+    store.appendNdjson("inbox", m2);
+    await host.deliver(agentId, m2);
+    await scheduler.advance(1_000);
+    assert.equal(session.prompts.length, 2);
+    assert.match(session.prompts[1].text, /for chat:oc_fail \(2 pending messages\)/);
+  } finally {
+    await host.shutdown("submit failure recovery test complete");
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("reminders, card interactions on chat:*, document comments, and redeliveries bypass debounce and coalescing", async () => {
+  const agentId = "cli_coalesceNonImA1";
+  const { root, store } = makeStore("larkin-coalesce-nonim-", agentId);
+  const session = new FakeSession();
+  const scheduler = new FakeScheduler();
+  const host = createRuntimeHost({
+    adapterFor: () => ({ id: "codex", capabilities: {}, async createSession() { return session; } }),
+    promptBuilder: new ContextPromptBuilder(),
+    stateStoreFor: () => store,
+    coalescePolicy: { delayMs: 5_000, maxWaitMs: 15_000 },
+    coalesceScheduler: scheduler,
+  });
+  try {
+    await host.start([{ agentId, name: agentId, runtime: "codex", model: "default", workspaceDir: root, stateDir: store.paths.root }]);
+
+    // Put an ordinary IM message for chat:oc_shared into its 5s debounce window.
+    const ordinary = { message_id: "om_ordinary_1", chat_id: "oc_shared", content: "hi", wake: true };
+    store.appendNdjson("inbox", ordinary);
+    assert.equal((await host.deliver(agentId, ordinary)).status, "deferred");
+    assert.equal(session.prompts.length, 0);
+
+    // Card interaction on the EXACT SAME chat:oc_shared must deliver immediately (not debounced, not coalesced).
+    const interaction = { message_id: "interaction_evt_1", kind: "interaction", chat_id: "oc_shared", content: "button press" };
+    store.appendNdjson("inbox", interaction);
+    assert.equal((await host.deliver(agentId, interaction)).status, "accepted");
+    assert.equal(session.prompts.length, 1);
+    assert.match(session.prompts[0].text, /for chat:oc_shared \(1 pending message\)/);
+
+    // Reminder delivers immediately as busyInput while session is busy.
+    const reminder = { message_id: "rem_evt_1", kind: "reminder", target: "runtime:reminder", content: "due" };
+    store.appendNdjson("inbox", reminder);
+    assert.equal((await host.deliver(agentId, reminder)).status, "accepted");
+
+    // Document comment delivers immediately.
+    const docComment = { message_id: "doc_comment_evt_1", kind: "document_comment", target: "document-comment:doc_1:c_1", content: "comment" };
+    store.appendNdjson("inbox", docComment);
+    assert.equal((await host.deliver(agentId, docComment)).status, "accepted");
+
+    // Startup redelivery delivers immediately.
+    const redelivery = { message_id: "redeliver_evt_1", kind: "redelivery", target: "runtime:redelivery", content: "redeliver" };
+    store.appendNdjson("inbox", redelivery);
+    assert.equal((await host.deliver(agentId, redelivery)).status, "accepted");
+
+    assert.equal(session.steers.length, 3);
+    assert.match(session.steers[0].text, /for runtime:reminder \(1 pending message\)/);
+    assert.match(session.steers[1].text, /for document-comment:doc_1:c_1 \(1 pending message\)/);
+    assert.match(session.steers[2].text, /for runtime:redelivery \(1 pending message\)/);
+  } finally {
+    await host.shutdown("non-coalesceable types test complete");
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("stage().commit() clears active coalesce timers on the previous agent instance", async () => {
+  const agentId = "cli_coalesceStageA1";
+  const oldSession = new FakeSession();
+  const nextSession = new FakeSession();
+  const scheduler = new FakeScheduler();
+  const host = createRuntimeHost({
+    adapterFor: () => ({ id: "pi", capabilities: {}, async createSession(input) { return input.model === "next" ? nextSession : oldSession; } }),
+    promptBuilder: new ContextPromptBuilder(),
+    coalescePolicy: { delayMs: 3_000, maxWaitMs: 15_000 },
+    coalesceScheduler: scheduler,
+  });
+  const base = { agentId, name: agentId, runtime: "pi", workspaceDir: "/tmp" };
+  try {
+    await host.start([{ ...base, model: "old" }]);
+    assert.equal((await host.deliver(agentId, { message_id: "om_stage_wait", chat_id: "oc_stage_wait" })).status, "deferred");
+    assert.equal(scheduler.pendingCount(), 1);
+    const staged = await host.stage({ ...base, model: "next" });
+    await staged.commit();
+    assert.equal(scheduler.pendingCount(), 0, "committing a staged candidate must clear old debounce timers");
+  } finally {
+    await host.shutdown("stage cleanup test complete");
+  }
+});
+
+test("notificationCoalesce config validates strictly, persists across mutations, and resolves priority correctly", () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "larkin-coalesce-cfg-"));
+  try {
+    const validRaw = {
+      version: 4,
+      serverId: "srv-coalesce",
+      mentionPolicy: "require",
+      notificationCoalesce: { delayMs: 4_000, maxWaitMs: 12_000 },
+      activeAgent: "cli_cfgCoalesceA1",
+      agents: { cli_cfgCoalesceA1: { runtime: "codex", model: "default" } },
+    };
+    const hydrated = normalizeConfig(structuredClone(validRaw), root);
+    assert.deepEqual(hydrated.notificationCoalesce, { delayMs: 4_000, maxWaitMs: 12_000 });
+    assert.deepEqual(toStored(hydrated).notificationCoalesce, { delayMs: 4_000, maxWaitMs: 12_000 });
+
+    // Persisted notificationCoalesce survives unrelated mutateConfig calls.
+    fs.chmodSync(root, 0o700);
+    fs.writeFileSync(path.join(root, "config.json"), `${JSON.stringify(validRaw, null, 2)}\n`, { mode: 0o600 });
+    mutateConfig({ LARKIN_CONFIG_DIR: root }, { kind: "set-global-mention", value: "free" }, { kind: "user" });
+    const reloaded = loadConfig({ LARKIN_CONFIG_DIR: root });
+    assert.deepEqual(reloaded.config.notificationCoalesce, { delayMs: 4_000, maxWaitMs: 12_000 });
+
+    // Invalid shapes/ranges are rejected.
+    for (const bad of [
+      "3000",
+      { delayMs: -1 },
+      { delayMs: 1.5 },
+      { delayMs: 60_001 },
+      { maxWaitMs: -1 },
+      { maxWaitMs: 300_001 },
+      { delayMs: 5_000, maxWaitMs: 4_000 },
+      { delayMs: 3_000, extra: 1 },
+    ]) {
+      assert.throws(() => normalizeConfig({ ...structuredClone(validRaw), notificationCoalesce: bad }, root));
+    }
+
+    // Priority: explicit > env > config > default, and maxWaitMs >= delayMs.
+    assert.deepEqual(resolveNotificationCoalescePolicy({}), {
+      delayMs: DEFAULT_NOTIFICATION_COALESCE_DELAY_MS,
+      maxWaitMs: DEFAULT_NOTIFICATION_COALESCE_MAX_WAIT_MS,
+    });
+    assert.deepEqual(resolveNotificationCoalescePolicy({
+      config: { delayMs: 4_000, maxWaitMs: 12_000 },
+    }), { delayMs: 4_000, maxWaitMs: 12_000 });
+    assert.deepEqual(resolveNotificationCoalescePolicy({
+      config: { delayMs: 4_000, maxWaitMs: 12_000 },
+      env: { LARKIN_NOTIFICATION_COALESCE_DELAY_MS: "0", LARKIN_NOTIFICATION_COALESCE_MAX_WAIT_MS: "8000" },
+    }), { delayMs: 0, maxWaitMs: 8_000 });
+    assert.deepEqual(resolveNotificationCoalescePolicy({
+      config: { delayMs: 4_000, maxWaitMs: 12_000 },
+      env: { LARKIN_NOTIFICATION_COALESCE_DELAY_MS: "2000", LARKIN_NOTIFICATION_COALESCE_MAX_WAIT_MS: "8000" },
+      explicit: { delayMs: 10_000 },
+    }), { delayMs: 10_000, maxWaitMs: 10_000 });
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("standing prompt v39 / v46-card polls all unread messages for the target without --limit 1", () => {
+  assert.equal(LARKIN_STANDING_PROMPT_VERSION, "larkin-standing-v39");
+  assert.equal(LARKIN_CARD_STANDING_PROMPT_VERSION, "larkin-standing-v46-card");
+  const builder = new ContextPromptBuilder();
+  for (const [replyMode, expectedVersion] of [["cli", "larkin-standing-v39"], ["card", "larkin-standing-v46-card"]]) {
+    const prompt = builder.build({ agentId: "cli_promptA1", runtime: "codex", replyMode });
+    assert.equal(prompt.version, expectedVersion);
+    assert.match(prompt.content, /first model tool call must be `larkin inbox poll --target <event_target>`/);
+    assert.doesNotMatch(prompt.content, /inbox poll --target <event_target> --limit 1/);
+    assert.match(prompt.content, /has_more.*true/i);
+    assert.match(prompt.content, /must not call `larkin inbox check`/);
+  }
+});

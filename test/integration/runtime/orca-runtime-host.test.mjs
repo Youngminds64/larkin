@@ -22,7 +22,7 @@ async function waitFor(predicate, label, timeoutMs = 5_000) {
   assert.fail(`timed out waiting for ${label}`);
 }
 
-function setup() {
+function setup(overrides = {}) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "larkin-orca-host-"));
   const agentId = "cli_orcaHostA1";
   const store = createAgentStateStore(root, agentId, {
@@ -59,6 +59,8 @@ function setup() {
     promptBuilder: new ContextPromptBuilder(),
     stateStoreFor: () => store,
     turnEndRetryPolicy: { baseDelayMs: 20, maxDelayMs: 20, maxAttempts: 3 },
+    coalescePolicy: overrides.coalescePolicy ?? { delayMs: 0 },
+    ...(overrides.coalesceScheduler ? { coalesceScheduler: overrides.coalesceScheduler } : {}),
   });
   host.subscribe((event) => events.push(event));
   const nextWait = async (requestId) => {
@@ -82,12 +84,12 @@ test("a wake opens one turn, busy input steers it with --now, and the turn ends 
     assert.match(h.sends[0].text, /^The Larkin Inbox changed for chat:oc_orca\b/, "the Host's own notice text is sent unchanged");
     assert.equal(h.host.isBusy(h.agentId), true);
 
-    const second = { message_id: "om_orca_2", chat_id: "oc_orca", content: "PRIVATE second message" };
+    const second = { message_id: "om_orca_2", chat_id: "oc_orca_2", content: "PRIVATE second message" };
     h.store.appendNdjson("inbox", second);
     assert.equal((await h.host.deliver(h.agentId, second)).status, "accepted");
     assert.equal(h.sends.length, 2);
     assert.equal(h.sends[1].now, true, "a message for a working bot steers its running turn");
-    assert.match(h.sends[1].text, /Inbox changed for chat:oc_orca/);
+    assert.match(h.sends[1].text, /Inbox changed for chat:oc_orca_2/);
 
     // The bot polls (both rows drain), Orca reports the first request shared, then the turn's end.
     assert.deepEqual(h.store.pollInbox().envelopes.map((row) => row.message_id), ["om_orca_1", "om_orca_2"]);
@@ -138,6 +140,66 @@ test("a turn that ends without polling the Inbox is redelivered with the same de
     assert.equal(h.store.readJson("runtimeDeliveries", { records: [] }).records[0].status, "consumed");
   } finally {
     await h.host.shutdown("orca redelivery test complete");
+    fs.rmSync(h.root, { recursive: true, force: true });
+  }
+});
+
+test("orca runtime coalesces same-topic burst into one send and suppresses extra --now steers while unconsumed", { timeout: 30_000 }, async () => {
+  const timers = new Map();
+  let nowMs = Date.parse("2026-01-01T00:00:00.000Z");
+  let nextId = 1;
+  const scheduler = {
+    now: () => nowMs,
+    setTimeout: (cb, ms) => { const id = nextId++; timers.set(id, { cb, dueAt: nowMs + ms }); return id; },
+    clearTimeout: (id) => { timers.delete(id); },
+    async advance(ms) {
+      nowMs += ms;
+      for (;;) {
+        const due = [...timers.entries()].filter(([, t]) => t.dueAt <= nowMs).sort((a, b) => a[1].dueAt - b[1].dueAt);
+        if (!due.length) break;
+        const [id, timer] = due[0];
+        timers.delete(id);
+        timer.cb();
+        await new Promise((resolve) => setImmediate(resolve));
+      }
+      await new Promise((resolve) => setImmediate(resolve));
+    },
+  };
+  const h = setup({ coalescePolicy: { delayMs: 3_000, maxWaitMs: 15_000 }, coalesceScheduler: scheduler });
+  try {
+    await h.host.start([h.config]);
+    const target = "thread:oc_orca_grp:omt_orca_t1";
+    const m1 = { message_id: "om_orca_b1", target, chat_id: "oc_orca_grp", thread_id: "omt_orca_t1", content: "text", wake: true };
+    const m2 = { message_id: "om_orca_b2", target, chat_id: "oc_orca_grp", thread_id: "omt_orca_t1", content: "image 1", wake: true };
+    const m3 = { message_id: "om_orca_b3", target, chat_id: "oc_orca_grp", thread_id: "omt_orca_t1", content: "image 2", wake: true };
+
+    h.store.appendNdjson("inbox", m1);
+    assert.equal((await h.host.deliver(h.agentId, m1)).status, "deferred");
+    await scheduler.advance(300);
+    h.store.appendNdjson("inbox", m2);
+    assert.equal((await h.host.deliver(h.agentId, m2)).status, "deferred");
+    assert.equal(h.sends.length, 0);
+
+    await scheduler.advance(3_000);
+    await waitFor(() => h.sends.length === 1, "coalesced orca wake");
+    assert.equal(h.sends[0].now, false);
+    assert.match(h.sends[0].text, /for thread:oc_orca_grp:omt_orca_t1 \(2 pending messages\)/);
+
+    // While the first coalesced wake is unconsumed, a third message on the same topic does NOT send --now.
+    h.store.appendNdjson("inbox", m3);
+    assert.equal((await h.host.deliver(h.agentId, m3)).status, "deferred");
+    assert.equal(h.sends.length, 1);
+
+    // One target poll drains all three messages and marks all three consumed.
+    const polled = h.store.pollInbox({ target });
+    assert.deepEqual(polled.envelopes.map((row) => row.message_id), ["om_orca_b1", "om_orca_b2", "om_orca_b3"]);
+    (await h.nextWait("r1")).settle({ status: "done", turn: "own", outcome: "success" });
+    await waitFor(() => !h.host.isBusy(h.agentId), "orca turn-end");
+    await new Promise((resolve) => setTimeout(resolve, 60));
+    assert.equal(h.sends.length, 1, "all three messages were handled in one Orca wake");
+    assert.deepEqual(h.store.readJson("runtimeDeliveries", { records: [] }).records.map((r) => r.status), ["consumed", "consumed", "consumed"]);
+  } finally {
+    await h.host.shutdown("orca coalesce test complete");
     fs.rmSync(h.root, { recursive: true, force: true });
   }
 });

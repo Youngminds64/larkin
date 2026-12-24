@@ -14,7 +14,10 @@ import { createNativeRuntimeAdapter } from "../../../dist/runtime/runtime-adapte
 // Unrelated RuntimeHost scenarios use a producer-valid canonical chat locator. The dedicated
 // runtime-inbox-target contract invokes the unwrapped production host for rejection coverage.
 function createRuntimeHost(options) {
-  const host = createProductionRuntimeHost(options);
+  const host = createProductionRuntimeHost({
+    ...options,
+    coalescePolicy: options.coalescePolicy ?? { delayMs: 0 },
+  });
   const deliver = host.deliver.bind(host);
   host.deliver = (agentId, envelope) => {
     const messageId = typeof envelope?.message_id === "string" ? envelope.message_id : "";
@@ -450,13 +453,13 @@ test("RuntimeHost stages a candidate session without stopping the old healthy Ag
   await host.start([{ ...base, model: "old" }]);
   await assert.rejects(host.stage({ ...base, model: "broken" }), /candidate handshake failed/);
   assert.deepEqual(oldSession.closes, []);
-  assert.equal((await host.deliver(base.agentId, { message_id: "om_old_still_usable" })).status, "accepted");
+  assert.equal((await host.deliver(base.agentId, { message_id: "om_old_still_usable", chat_id: "oc_stage_old" })).status, "accepted");
   oldSession.emit({ type: "turn-end" });
   const staged = await host.stage({ ...base, model: "next" });
   assert.deepEqual(oldSession.closes, []);
   await staged.commit();
   assert.deepEqual(oldSession.closes, ["runtime candidate committed"]);
-  assert.equal((await host.deliver(base.agentId, { message_id: "om_next_usable" })).status, "accepted");
+  assert.equal((await host.deliver(base.agentId, { message_id: "om_next_usable", chat_id: "oc_stage_next" })).status, "accepted");
   assert.equal(nextSession.prompts.length, 1);
   await host.shutdown("done");
 });
@@ -815,7 +818,7 @@ test("Runtime Host owns duplicate suppression, busy delivery and turn-boundary r
 
   session.emit({ type: "turn-start", turnId: "turn-1" });
   session.nextBusy = { status: "deferred", inputId: "ignored", reason: "turn raced" };
-  const deferred = await host.deliver("cli_hostA1", { message_id: "om_2", seq: 2 });
+  const deferred = await host.deliver("cli_hostA1", { message_id: "om_2", chat_id: "oc_host_2", seq: 2 });
   assert.equal(deferred.status, "deferred");
   assert.equal(session.steers.length, 1);
   assert.deepEqual(session.cancels, []);
@@ -1002,8 +1005,8 @@ test("Runtime Host reserves a turn before prompt yields so the second delivery s
   const adapter = { id: "codex", capabilities: {}, async createSession() { return session; } };
   const host = createRuntimeHost({ adapterFor: () => adapter, promptBuilder: new ContextPromptBuilder() });
   await host.start([{ agentId: "cli_raceA1", name: "cli_raceA1", runtime: "codex", model: "gpt", workspaceDir: "/tmp" }]);
-  const first = host.deliver("cli_raceA1", { message_id: "om_first" });
-  const second = await host.deliver("cli_raceA1", { message_id: "om_second" });
+  const first = host.deliver("cli_raceA1", { message_id: "om_first", chat_id: "oc_race_1" });
+  const second = await host.deliver("cli_raceA1", { message_id: "om_second", chat_id: "oc_race_2" });
   assert.equal(session.prompts.length, 1);
   assert.equal(session.steers.length, 1);
   assert.equal(second.status, "accepted");
@@ -1081,15 +1084,16 @@ test("turn end re-wakes only accepted canonical rows left by a partial poll, inc
 
     await waitForCondition(() => session.prompts.length === 2);
     assert.equal(session.prompts.length, 2, "remaining canonical rows schedule one replacement wake after bounded backoff");
-    assert.equal(session.prompts[1].inputId, receipts[1].deliveryId, "retry preserves the oldest unconsumed delivery identity");
+    assert.equal(session.prompts[1].inputId, receipts[3].deliveryId, "retry preserves the active coalesced leader delivery identity");
+    assert.match(session.prompts[1].text, /\(3 pending messages\)/, "replacement wake reports live target pending count");
     assert.deepEqual(store.readNdjson("inbox").map((row) => row.message_id), ["om_partial_2", "om_partial_3", "om_partial_4"]);
     const statusesAfterRetry = Object.fromEntries(store.readJson("runtimeDeliveries", { records: [] }).records
       .map((record) => [record.messageId, record.status]));
     assert.deepEqual(statusesAfterRetry, {
       om_partial_1: "consumed",
-      om_partial_2: "accepted",
+      om_partial_2: "pending",
       om_partial_3: "pending",
-      om_partial_4: "pending",
+      om_partial_4: "accepted",
     });
 
     const drained = store.pollInbox({ target });
@@ -1693,9 +1697,9 @@ test("retryable busy-input error waits for the real turn boundary before retryin
   const host = createRuntimeHost({ adapterFor: () => ({ id: "codex", capabilities: {}, async createSession() { return session; } }),
     promptBuilder: new ContextPromptBuilder() });
   await host.start([{ agentId: "cli_busyErrorA1", name: "cli_busyErrorA1", runtime: "codex", model: "g", workspaceDir: "/tmp" }]);
-  await host.deliver("cli_busyErrorA1", { message_id: "om_turn_owner" });
+  await host.deliver("cli_busyErrorA1", { message_id: "om_turn_owner", chat_id: "oc_busy_error_1" });
   session.emit({ type: "turn-start", turnId: "turn-owner" });
-  const busyReceipt = await host.deliver("cli_busyErrorA1", { message_id: "om_failed_steer" });
+  const busyReceipt = await host.deliver("cli_busyErrorA1", { message_id: "om_failed_steer", chat_id: "oc_busy_error_2" });
   session.emit({ type: "input-error", inputId: busyReceipt.deliveryId, retryable: true, message: "steer rejected" });
   await new Promise((resolve) => setImmediate(resolve));
   assert.equal(session.prompts.length, 1, "active turn is not mistaken for an idle boundary");
@@ -1720,9 +1724,9 @@ test("aborted prompt plus busy steer retries one owner per real terminal boundar
   const host = createRuntimeHost({ adapterFor: () => ({ id: "pi", capabilities: {}, async createSession() { return session; } }),
     promptBuilder: new ContextPromptBuilder() });
   await host.start([{ agentId: "cli_abortOwnedA1", name: "abort-owned", runtime: "pi", model: "fixture/pi", workspaceDir: "/tmp" }]);
-  const prompt = await host.deliver("cli_abortOwnedA1", { message_id: "om_abort_owner_a" });
+  const prompt = await host.deliver("cli_abortOwnedA1", { message_id: "om_abort_owner_a", chat_id: "oc_abort_owner_1" });
   session.emit({ type: "turn-start", turnId: "turn-abort-owned" });
-  const steer = await host.deliver("cli_abortOwnedA1", { message_id: "om_abort_owner_b" });
+  const steer = await host.deliver("cli_abortOwnedA1", { message_id: "om_abort_owner_b", chat_id: "oc_abort_owner_2" });
   session.emit({ type: "activity", activity: "text" });
   session.emit({ type: "input-error", inputId: prompt.deliveryId, retryable: true, willRetry: false, message: "Pi assistant turn aborted" });
   session.emit({ type: "input-error", inputId: steer.deliveryId, retryable: true, willRetry: false, message: "Pi assistant turn aborted" });
@@ -1753,9 +1757,9 @@ test("a failed Codex turn closes both prompt and steer deliveries instead of lea
   const host = createRuntimeHost({ adapterFor: () => ({ id: "codex", capabilities: {}, async createSession() { return session; } }),
     promptBuilder: new ContextPromptBuilder(), stateStoreFor: () => stateStore });
   await host.start([{ agentId: "cli_turnOwnA1", name: "cli_turnOwnA1", runtime: "codex", model: "g", workspaceDir: "/tmp" }]);
-  const prompt = await host.deliver("cli_turnOwnA1", { message_id: "om_owned_A" });
+  const prompt = await host.deliver("cli_turnOwnA1", { message_id: "om_owned_A", chat_id: "oc_owned_1" });
   session.emit({ type: "turn-start", turnId: "turn-owned" });
-  const steer = await host.deliver("cli_turnOwnA1", { message_id: "om_owned_B" });
+  const steer = await host.deliver("cli_turnOwnA1", { message_id: "om_owned_B", chat_id: "oc_owned_2" });
   session.emit({ type: "input-error", inputId: prompt.deliveryId, retryable: false, willRetry: false, message: "turn failed" });
   session.emit({ type: "input-error", inputId: steer.deliveryId, retryable: false, willRetry: false, message: "turn failed" });
   session.emit({ type: "turn-end", turnId: "turn-owned" });
@@ -1782,9 +1786,9 @@ test("terminal input events during a busy submission coalesce one retry after su
   const host = createRuntimeHost({ adapterFor: () => ({ id: "codex", capabilities: {}, async createSession() { return session; } }),
     promptBuilder: new ContextPromptBuilder(), stateStoreFor: () => stateStore });
   await host.start([{ agentId: "cli_coalesceA1", name: "cli_coalesceA1", runtime: "codex", model: "g", workspaceDir: "/tmp" }]);
-  const prompt = await host.deliver("cli_coalesceA1", { message_id: "om_coalesce_A" });
+  const prompt = await host.deliver("cli_coalesceA1", { message_id: "om_coalesce_A", chat_id: "oc_coalesce_1" });
   session.emit({ type: "turn-start", turnId: "turn-coalesce" });
-  const busyDelivery = host.deliver("cli_coalesceA1", { message_id: "om_coalesce_B" });
+  const busyDelivery = host.deliver("cli_coalesceA1", { message_id: "om_coalesce_B", chat_id: "oc_coalesce_2" });
   await new Promise((resolve) => setImmediate(resolve));
   const busyInputId = session.steers[0].inputId;
   session.emit({ type: "input-error", inputId: prompt.deliveryId, retryable: true, willRetry: false, message: "interrupted" });
@@ -2195,7 +2199,7 @@ test("session reset ignores consumed waking Inbox rows retained in the store", a
 
 test("forced session reset re-arms only unconsumed waking backlog when consumed rows are also retained", async () => {
   const consumedRow = { message_id: "om_mix_consumed", chat_id: "oc_mix", target: "chat:oc_mix", content: "already done", wake: true };
-  const pendingRow = { message_id: "om_mix_pending", chat_id: "oc_mix", target: "chat:oc_mix", content: "still owed", wake: true };
+  const pendingRow = { message_id: "om_mix_pending", chat_id: "oc_mix_pending", target: "chat:oc_mix_pending", content: "still owed", wake: true };
   const state = inMemoryResetStore([consumedRow, pendingRow]);
   const sessions = [new FakeSession(), new FakeSession()];
   let creates = 0;
@@ -2537,12 +2541,13 @@ test("issue 138: leftover inbox_update is not promoted during Pi compaction reco
   try {
     await host.start([{ agentId, name: agentId, runtime: "pi", model: "model", workspaceDir: path.join(root, "agents", agentId), stateDir: store.paths.root }]);
     const target = "chat:oc_issue138_compact";
+    const lateTarget = "chat:oc_issue138_compact_2";
     store.appendNdjson("inbox", { message_id: "om_issue138_overflow", target, content: "overflow" });
     const first = await host.deliver(agentId, { message_id: "om_issue138_overflow", target });
     assert.equal(first.status, "accepted");
     session.emit({ type: "turn-start", turnId: "turn-compact-skip" });
-    store.appendNdjson("inbox", { message_id: "om_issue138_late_compact", target, content: "late during overflow" });
-    const late = await host.deliver(agentId, { message_id: "om_issue138_late_compact", target });
+    store.appendNdjson("inbox", { message_id: "om_issue138_late_compact", target: lateTarget, content: "late during overflow" });
+    const late = await host.deliver(agentId, { message_id: "om_issue138_late_compact", target: lateTarget });
     assert.equal(late.status, "accepted");
     assert.equal(session.steers[0]?.kind, "inbox_update");
     session.emit({
@@ -2644,7 +2649,7 @@ test("RuntimeHost treats an unowned Pi turn as busy and does not schedule a seco
     session.emit({ type: "turn-start", turnId: "pi-followup" });
     assert.equal(host.isBusy("cli_piNativeFollowA1"), true);
     assert.equal(session.prompts.length, 1, "unowned Pi turn must not cause a second host prompt");
-    const steered = await host.deliver("cli_piNativeFollowA1", { message_id: "om_pi_native_steer", chat_id: "oc_pi_native_follow", content: "during followup" });
+    const steered = await host.deliver("cli_piNativeFollowA1", { message_id: "om_pi_native_steer", chat_id: "oc_pi_native_follow_2", content: "during followup" });
     assert.equal(steered.status, "accepted");
     assert.equal(session.steers.length, 1, "Inbox during an unowned turn must use busyInput/steer");
     assert.equal(session.prompts.length, 1);
@@ -2674,7 +2679,7 @@ test("RuntimeHost retries a rejected prompt after an unowned Pi turn ends", asyn
     assert.equal(session.prompts.length, 1);
     session.emit({ type: "turn-start", turnId: "pi-followup" });
     session.nextBusy = { status: "rejected", retryable: true, reason: "Agent is already processing" };
-    const deferred = await host.deliver("cli_piNativeRetryA1", { message_id: "om_pi_native_retry_later", chat_id: "oc_pi_native_retry", content: "later" });
+    const deferred = await host.deliver("cli_piNativeRetryA1", { message_id: "om_pi_native_retry_later", chat_id: "oc_pi_native_retry_2", content: "later" });
     assert.equal(deferred.status, "deferred");
     assert.equal(session.prompts.length, 1);
     session.nextBusy = { status: "accepted" };

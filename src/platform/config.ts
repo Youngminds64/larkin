@@ -39,6 +39,22 @@ export const DEFAULT_INBOX_AUDIT_INTERVAL_MS = 15 * 60_000;
 export const MIN_INBOX_AUDIT_INTERVAL_MS = 60_000;
 export const MAX_INBOX_AUDIT_INTERVAL_MS = 24 * 60 * 60_000;
 
+export const DEFAULT_NOTIFICATION_COALESCE_DELAY_MS = 3_000;
+export const DEFAULT_NOTIFICATION_COALESCE_MAX_WAIT_MS = 15_000;
+export const MIN_NOTIFICATION_COALESCE_DELAY_MS = 0;
+export const MAX_NOTIFICATION_COALESCE_DELAY_MS = 60_000;
+export const MIN_NOTIFICATION_COALESCE_MAX_WAIT_MS = 0;
+export const MAX_NOTIFICATION_COALESCE_MAX_WAIT_MS = 300_000;
+
+export interface NotificationCoalesceSettings {
+  delayMs?: number;
+  maxWaitMs?: number;
+}
+export interface NotificationCoalesceResolved {
+  delayMs: number;
+  maxWaitMs: number;
+}
+
 export interface StoredAgent {
   runtime: string;
   model: string;
@@ -85,6 +101,8 @@ export interface HydratedConfig {
   serverId: string | null;
   mentionPolicy: MentionPolicy;
   inboxAudit?: InboxAuditResolved;
+  /** Optional per-target notification coalescing debounce window (delayMs / maxWaitMs). */
+  notificationCoalesce?: NotificationCoalesceSettings;
   /** Who delivers IM replies; absent means the Runtime process default (LARKIN_REPLY_MODE, else cli). */
   replyMode?: ReplyMode;
   configDir: string;
@@ -126,7 +144,8 @@ interface ConfigApplyFile { version: 1; persistedRevision: string; agents: Recor
 
 const TOP_FIELDS_V3 = new Set(["version", "serverId", "activeAgent", "agents"]);
 const TOP_FIELDS_V4 = new Set(["version", "serverId", "mentionPolicy", "activeAgent", "agents"]);
-const OPTIONAL_TOP_FIELDS_V4 = new Set(["inboxAudit", "replyMode"]);
+const OPTIONAL_TOP_FIELDS_V4 = new Set(["inboxAudit", "replyMode", "notificationCoalesce"]);
+const NOTIFICATION_COALESCE_FIELDS = new Set(["delayMs", "maxWaitMs"]);
 const AGENT_FIELDS_V3 = new Set(["runtime", "model", "effort", "noMentionChats", "createdAt"]);
 const AGENT_FIELDS_V4 = new Set(["runtime", "model", "effort", "sandbox", "fastMode", "replyMode", "mentionPolicy", "chatMentionPolicies", "inboxAudit", "orca", "createdAt"]);
 const ORCA_FIELDS = new Set(["bot", "chat"]);
@@ -273,6 +292,65 @@ function resolvedInboxAudit(settings: InboxAuditSettings | undefined): InboxAudi
     enabled: settings?.enabled ?? false,
     intervalMs: settings?.intervalMs ?? DEFAULT_INBOX_AUDIT_INTERVAL_MS,
   };
+}
+
+function assertNotificationCoalesceDelayMs(value: unknown, label = "config.notificationCoalesce.delayMs"): asserts value is number {
+  if (typeof value !== "number" || !Number.isSafeInteger(value)
+      || value < MIN_NOTIFICATION_COALESCE_DELAY_MS || value > MAX_NOTIFICATION_COALESCE_DELAY_MS) {
+    throw new Error(`${label} 必须是 ${MIN_NOTIFICATION_COALESCE_DELAY_MS}–${MAX_NOTIFICATION_COALESCE_DELAY_MS} 的整数毫秒`);
+  }
+}
+
+function assertNotificationCoalesceMaxWaitMs(value: unknown, label = "config.notificationCoalesce.maxWaitMs"): asserts value is number {
+  if (typeof value !== "number" || !Number.isSafeInteger(value)
+      || value < MIN_NOTIFICATION_COALESCE_MAX_WAIT_MS || value > MAX_NOTIFICATION_COALESCE_MAX_WAIT_MS) {
+    throw new Error(`${label} 必须是 ${MIN_NOTIFICATION_COALESCE_MAX_WAIT_MS}–${MAX_NOTIFICATION_COALESCE_MAX_WAIT_MS} 的整数毫秒`);
+  }
+}
+
+function parseStoredNotificationCoalesce(value: unknown, label: string): NotificationCoalesceSettings {
+  if (!isPlainObject(value)) throw new Error(`${label} 必须是普通 object`);
+  assertAllowedFields(value, NOTIFICATION_COALESCE_FIELDS, label);
+  const settings: NotificationCoalesceSettings = {};
+  if (Object.hasOwn(value, "delayMs")) {
+    assertNotificationCoalesceDelayMs(value.delayMs, `${label}.delayMs`);
+    settings.delayMs = value.delayMs;
+  }
+  if (Object.hasOwn(value, "maxWaitMs")) {
+    assertNotificationCoalesceMaxWaitMs(value.maxWaitMs, `${label}.maxWaitMs`);
+    settings.maxWaitMs = value.maxWaitMs;
+  }
+  if (settings.delayMs !== undefined && settings.maxWaitMs !== undefined && settings.maxWaitMs < settings.delayMs) {
+    throw new Error(`${label}.maxWaitMs 不能小于 ${label}.delayMs`);
+  }
+  return settings;
+}
+
+function parseEnvCoalesceMs(raw: string | undefined, min: number, max: number): number | undefined {
+  if (typeof raw !== "string") return undefined;
+  const trimmed = raw.trim();
+  if (!/^\d+$/.test(trimmed)) return undefined;
+  const parsed = Number(trimmed);
+  if (!Number.isSafeInteger(parsed) || parsed < min || parsed > max) return undefined;
+  return parsed;
+}
+
+export function resolveNotificationCoalescePolicy(input: {
+  explicit?: NotificationCoalesceSettings;
+  env?: Env;
+  config?: NotificationCoalesceSettings;
+} = {}): NotificationCoalesceResolved {
+  const explicitDelay = typeof input.explicit?.delayMs === "number" && Number.isFinite(input.explicit.delayMs) && input.explicit.delayMs >= 0
+    ? Math.floor(input.explicit.delayMs) : undefined;
+  const explicitMaxWait = typeof input.explicit?.maxWaitMs === "number" && Number.isFinite(input.explicit.maxWaitMs) && input.explicit.maxWaitMs >= 0
+    ? Math.floor(input.explicit.maxWaitMs) : undefined;
+  const envDelay = parseEnvCoalesceMs(input.env?.LARKIN_NOTIFICATION_COALESCE_DELAY_MS,
+    MIN_NOTIFICATION_COALESCE_DELAY_MS, MAX_NOTIFICATION_COALESCE_DELAY_MS);
+  const envMaxWait = parseEnvCoalesceMs(input.env?.LARKIN_NOTIFICATION_COALESCE_MAX_WAIT_MS,
+    MIN_NOTIFICATION_COALESCE_MAX_WAIT_MS, MAX_NOTIFICATION_COALESCE_MAX_WAIT_MS);
+  const delayMs = explicitDelay ?? envDelay ?? input.config?.delayMs ?? DEFAULT_NOTIFICATION_COALESCE_DELAY_MS;
+  const rawMaxWaitMs = explicitMaxWait ?? envMaxWait ?? input.config?.maxWaitMs ?? DEFAULT_NOTIFICATION_COALESCE_MAX_WAIT_MS;
+  return { delayMs, maxWaitMs: Math.max(rawMaxWaitMs, delayMs) };
 }
 
 function dropRetiredProcessingEye(raw: Obj): void {
@@ -469,9 +547,13 @@ export function normalizeConfig(raw: unknown, configDir: string, { mint }: { min
   const inboxAudit = version === 4 && Object.hasOwn(raw, "inboxAudit")
     ? resolvedInboxAudit(parseStoredInboxAudit(raw.inboxAudit, "config.inboxAudit"))
     : undefined;
+  const notificationCoalesce = version === 4 && Object.hasOwn(raw, "notificationCoalesce")
+    ? parseStoredNotificationCoalesce(raw.notificationCoalesce, "config.notificationCoalesce")
+    : undefined;
   return {
     version: 4, serverId: raw.serverId, mentionPolicy: version === 4 ? raw.mentionPolicy as MentionPolicy : "require",
     ...(inboxAudit ? { inboxAudit } : {}),
+    ...(notificationCoalesce ? { notificationCoalesce } : {}),
     ...(replyMode ? { replyMode } : {}),
     configDir: layout.configDir, larkinHome: layout.larkinHome, larkConfigDir: resolveLarkConfigDir({}, layout.root), activeAgent: raw.activeAgent as string | null, agents,
   };
@@ -662,13 +744,15 @@ export function selectAgent(config: HydratedConfig, env: Env = process.env): Hyd
 }
 
 export function toStored(config: HydratedConfig): {
-  version: 4; serverId: string | null; mentionPolicy: MentionPolicy; inboxAudit?: InboxAuditResolved; replyMode?: ReplyMode;
+  version: 4; serverId: string | null; mentionPolicy: MentionPolicy; inboxAudit?: InboxAuditResolved;
+  notificationCoalesce?: NotificationCoalesceSettings; replyMode?: ReplyMode;
   activeAgent: string | null; agents: Record<string, StoredAgent>;
 } {
   const out: ReturnType<typeof toStored> = {
     version: 4, serverId: config.serverId, mentionPolicy: config.mentionPolicy, activeAgent: config.activeAgent, agents: {},
   };
   if (config.inboxAudit) out.inboxAudit = { enabled: config.inboxAudit.enabled, intervalMs: config.inboxAudit.intervalMs };
+  if (config.notificationCoalesce) out.notificationCoalesce = { ...config.notificationCoalesce };
   if (config.replyMode) out.replyMode = config.replyMode;
   for (const [key, agent] of Object.entries(config.agents || {})) {
     const stored: StoredAgent = { runtime: agent.runtime, model: agent.model };

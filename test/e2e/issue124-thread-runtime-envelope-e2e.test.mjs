@@ -44,6 +44,7 @@ function fixture() {
   const runtimeHost = createRuntimeHost({
     adapterFor: () => ({ id: "codex", capabilities: {}, async createSession() { return session; } }),
     promptBuilder: new ContextPromptBuilder(), stateStoreFor: () => store, assertOfficialCliReady: () => {},
+    coalescePolicy: { delayMs: 0 },
   });
   runtimeHost.subscribe((event) => runtimeEvents.push(event));
   const persistedObjects = [];
