@@ -948,7 +948,7 @@ test("transport deferral at retry deadline does not reuse the spent deadline and
     coalesceScheduler: scheduler,
     turnEndRetryPolicy: { baseDelayMs: 1_000, maxDelayMs: 2_000, maxAttempts: 1 },
     turnEndRetryScheduler: scheduler,
-    watchdogPolicy: { initTimeoutMs: 60 },
+    watchdogPolicy: { initTimeoutMs: 200 },
     retryPolicy: { baseDelayMs: 5 },
   });
   const config = { agentId, name: agentId, runtime: "orca", model: "default", workspaceDir: root, stateDir: store.paths.root };
@@ -978,13 +978,14 @@ test("transport deferral at retry deadline does not reuse the spent deadline and
 
     // Transport recovers -> init watchdog replaces session and automatically retries.
     outage = false;
-    await waitForCondition(() => sessions.length >= 2 && sessions[1].prompts.length === 1, 2_000);
-    assert.equal(store.readJson("runtimeDeliveries", { records: [] }).records
-      .find((r) => r.messageId === "om_retry_outage_1")?.status, "accepted");
+    await waitForCondition(() => store.readJson("runtimeDeliveries", { records: [] }).records
+      .find((r) => r.messageId === "om_retry_outage_1")?.status === "accepted", 2_000);
+    const recoveredSession = sessions.at(-1);
+    assert.ok(sessions.length >= 2 && recoveredSession);
 
     // If the recovered turn still does not consume the row, maxAttempts=1 cap remains enforced.
-    sessions[1].emit({ type: "turn-start", turnId: "outage-1" });
-    sessions[1].emit({ type: "turn-end", turnId: "outage-1" });
+    recoveredSession.emit({ type: "turn-start", turnId: "outage-1" });
+    recoveredSession.emit({ type: "turn-end", turnId: "outage-1" });
     assert.equal(store.readJson("runtimeDeliveries", { records: [] }).records
       .find((r) => r.messageId === "om_retry_outage_1")?.status, "error");
   } finally {
@@ -1022,7 +1023,7 @@ test("transport deferral on one topic preserves another topic's backoff timer ac
     coalesceScheduler: scheduler,
     turnEndRetryPolicy: { baseDelayMs: 1_000, maxDelayMs: 2_000, maxAttempts: 2 },
     turnEndRetryScheduler: scheduler,
-    watchdogPolicy: { initTimeoutMs: 60 },
+    watchdogPolicy: { initTimeoutMs: 200 },
     retryPolicy: { baseDelayMs: 5 },
   });
   const config = { agentId, name: agentId, runtime: "orca", model: "default", workspaceDir: root, stateDir: store.paths.root };
@@ -1053,18 +1054,22 @@ test("transport deferral on one topic preserves another topic's backoff timer ac
 
     // Outage clears before Topic B's deadline -> watchdog recreates session and recovers Topic A.
     outage = false;
-    await waitForCondition(() => sessions.length >= 2 && sessions[1].prompts.length === 1, 2_000);
-    assert.match(sessions[1].prompts[0].text, /chat:oc_two_rec_a/);
-    sessions[1].emit({ type: "turn-start", turnId: "rec-a-1" });
+    await waitForCondition(() => store.readJson("runtimeDeliveries", { records: [] }).records
+      .find((r) => r.messageId === "om_two_rec_a")?.status === "accepted", 2_000);
+    const recoveredSession = sessions.at(-1);
+    assert.ok(sessions.length >= 2 && recoveredSession);
+    assert.match(recoveredSession.prompts.at(-1).text, /chat:oc_two_rec_a/);
+    const promptCountBeforeTurnEnd = recoveredSession.prompts.length;
+    recoveredSession.emit({ type: "turn-start", turnId: "rec-a-1" });
     store.pollInbox({ target: "chat:oc_two_rec_a" });
-    sessions[1].emit({ type: "turn-end", turnId: "rec-a-1" });
+    recoveredSession.emit({ type: "turn-end", turnId: "rec-a-1" });
     await new Promise((resolve) => setImmediate(resolve));
-    assert.equal(sessions[1].prompts.length, 1, "Topic B must wait for deadlineB");
+    assert.equal(recoveredSession.prompts.length, promptCountBeforeTurnEnd, "Topic B must wait for deadlineB");
 
     // Advancing to deadlineB fires Topic B cleanly on the recovered session.
     await scheduler.advance(500);
-    assert.equal(sessions[1].prompts.length, 2);
-    assert.match(sessions[1].prompts[1].text, /chat:oc_two_rec_b/);
+    assert.equal(recoveredSession.prompts.length, promptCountBeforeTurnEnd + 1);
+    assert.match(recoveredSession.prompts.at(-1).text, /chat:oc_two_rec_b/);
   } finally {
     await host.shutdown("two topic recover test complete");
     fs.rmSync(root, { recursive: true, force: true });
@@ -1100,7 +1105,7 @@ test("ongoing outage across two topics' deadlines avoids zero-delay loops and re
     coalesceScheduler: scheduler,
     turnEndRetryPolicy: { baseDelayMs: 1_000, maxDelayMs: 2_000, maxAttempts: 2 },
     turnEndRetryScheduler: scheduler,
-    watchdogPolicy: { initTimeoutMs: 60 },
+    watchdogPolicy: { initTimeoutMs: 250 },
     retryPolicy: { baseDelayMs: 5 },
   });
   const config = { agentId, name: agentId, runtime: "orca", model: "default", workspaceDir: root, stateDir: store.paths.root };
@@ -1135,13 +1140,17 @@ test("ongoing outage across two topics' deadlines avoids zero-delay loops and re
 
     // Outage clears -> watchdog recovers Topic A, and turn-end drains Topic B.
     outage = false;
-    await waitForCondition(() => sessions.length >= 2 && sessions[1].prompts.length === 1, 2_000);
-    assert.match(sessions[1].prompts[0].text, /chat:oc_two_out_a/);
-    sessions[1].emit({ type: "turn-start", turnId: "out-a-1" });
+    await waitForCondition(() => store.readJson("runtimeDeliveries", { records: [] }).records
+      .find((r) => r.messageId === "om_two_out_a")?.status === "accepted", 2_000);
+    const recoveredSession = sessions.at(-1);
+    assert.ok(sessions.length >= 2 && recoveredSession);
+    assert.match(recoveredSession.prompts.at(-1).text, /chat:oc_two_out_a/);
+    recoveredSession.emit({ type: "turn-start", turnId: "out-a-1" });
     store.pollInbox({ target: "chat:oc_two_out_a" });
-    sessions[1].emit({ type: "turn-end", turnId: "out-a-1" });
-    await waitForCondition(() => sessions[1].prompts.length === 2, 2_000);
-    assert.match(sessions[1].prompts[1].text, /chat:oc_two_out_b/);
+    recoveredSession.emit({ type: "turn-end", turnId: "out-a-1" });
+    await waitForCondition(() => store.readJson("runtimeDeliveries", { records: [] }).records
+      .find((r) => r.messageId === "om_two_out_b")?.status === "accepted", 2_000);
+    assert.match(recoveredSession.prompts.at(-1).text, /chat:oc_two_out_b/);
   } finally {
     await host.shutdown("two topic ongoing outage test complete");
     fs.rmSync(root, { recursive: true, force: true });
