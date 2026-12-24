@@ -1213,3 +1213,89 @@ test("coalesce window on a topic with an elapsed retryNotBefore does not trigger
     fs.rmSync(root, { recursive: true, force: true });
   }
 });
+
+test("turn-end reconciliation with an elapsed retry on another topic does not double-submit during outage and preserves new backoff", async () => {
+  const agentId = "cli_coalesceTurnEndElapsedA1";
+  const { root, store } = makeStore("larkin-coalesce-turnend-elap-", agentId);
+  const scheduler = new FakeScheduler();
+  const sessions = [];
+  const attempts = [];
+  let outage = false;
+  const host = createRuntimeHost({
+    adapterFor: () => ({
+      id: "orca",
+      capabilities: {},
+      async createSession() {
+        const s = new FakeSession();
+        s.sessionId = `orca-turnend-elap-${sessions.length + 1}`;
+        s.nextPrompt = (input) => {
+          attempts.push({ at: scheduler.now(), text: input.text, session: s.sessionId });
+          if (outage) return { status: "deferred", inputId: input.inputId, reason: "temporary Orca send failure" };
+          return { status: "accepted", inputId: input.inputId };
+        };
+        sessions.push(s);
+        return s;
+      },
+    }),
+    promptBuilder: new ContextPromptBuilder(),
+    stateStoreFor: () => store,
+    coalescePolicy: { delayMs: 0 },
+    coalesceScheduler: scheduler,
+    turnEndRetryPolicy: { baseDelayMs: 1_000, maxDelayMs: 2_000, maxAttempts: 2 },
+    turnEndRetryScheduler: scheduler,
+    watchdogPolicy: { initTimeoutMs: 250 },
+    retryPolicy: { baseDelayMs: 5 },
+  });
+  const config = { agentId, name: agentId, runtime: "orca", model: "default", workspaceDir: root, stateDir: store.paths.root };
+  try {
+    await host.start([config]);
+    // Topic A wakes and fails to consume -> retryNotBefore at +1000ms.
+    const msgA = { message_id: "om_te_elap_a", chat_id: "oc_te_elap_a", content: "a", wake: true };
+    store.appendCanonicalInboxOnce(msgA);
+    assert.equal((await host.deliver(agentId, msgA)).status, "accepted");
+    sessions[0].emit({ type: "turn-start", turnId: "te-a-0" });
+    sessions[0].emit({ type: "turn-end", turnId: "te-a-0" });
+
+    // Topic B starts a turn while Topic A is in backoff.
+    const msgB = { message_id: "om_te_elap_b", chat_id: "oc_te_elap_b", content: "b", wake: true };
+    store.appendCanonicalInboxOnce(msgB);
+    assert.equal((await host.deliver(agentId, msgB)).status, "accepted");
+    sessions[0].emit({ type: "turn-start", turnId: "te-b-0" });
+
+    // Advance 1200ms so Topic A's retry timer fires while busy on Topic B and leaves retryNotBefore elapsed.
+    await scheduler.advance(1_200);
+    assert.equal(scheduler.pendingCount(), 0);
+
+    // Now transport outage begins and Topic B ends without consuming -> Topic B gets retryNotBefore at +1000ms.
+    outage = true;
+    const turnEndAt = scheduler.now();
+    sessions[0].emit({ type: "turn-end", turnId: "te-b-0" });
+    await scheduler.advance(0);
+
+    // Topic A must be attempted only once at turnEndAt, and Topic B's future backoff timer must be scheduled.
+    assert.equal(attempts.filter((item) => item.at === turnEndAt).length, 1);
+    assert.match(attempts.at(-1).text, /chat:oc_te_elap_a/);
+    assert.equal(scheduler.pendingCount(), 1, "Topic B future backoff timer must be armed instead of a 0ms timer for Topic A");
+
+    // Outage clears -> watchdog recovers Topic A, and after Topic A consumes, Topic B fires at its deadline.
+    outage = false;
+    await waitForCondition(() => store.readJson("runtimeDeliveries", { records: [] }).records
+      .find((r) => r.messageId === "om_te_elap_a")?.status === "accepted", 2_000);
+    const recoveredSession = sessions.at(-1);
+    assert.ok(sessions.length >= 2 && recoveredSession);
+    assert.match(recoveredSession.prompts.at(-1).text, /chat:oc_te_elap_a/);
+    const promptsBeforeConsume = recoveredSession.prompts.length;
+    recoveredSession.emit({ type: "turn-start", turnId: "te-a-1" });
+    store.pollInbox({ target: "chat:oc_te_elap_a" });
+    recoveredSession.emit({ type: "turn-end", turnId: "te-a-1" });
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.equal(recoveredSession.prompts.length, promptsBeforeConsume, "Topic B must wait until its retry deadline");
+
+    await scheduler.advance(1_000);
+    assert.equal(recoveredSession.prompts.length, promptsBeforeConsume + 1);
+    assert.match(recoveredSession.prompts.at(-1).text, /chat:oc_te_elap_b/);
+  } finally {
+    await host.shutdown("turn-end elapsed retry test complete");
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});

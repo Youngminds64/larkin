@@ -1096,7 +1096,7 @@ export function createRuntimeHost(options: {
           if (!hasRemainingActive) clearCoalesceWindow(agent, target);
         }
       }
-      schedulePendingRetry(agent);
+      schedulePendingRetry(agent, { futureOnly: true });
       return;
     }
     const consumed: DeliveryRecord[] = [];
@@ -1207,7 +1207,7 @@ export function createRuntimeHost(options: {
       deliveryId: record.deliveryId, messageId: record.messageId, status: "deferred", reason: TURN_END_RETRY_REASON });
     for (const record of exhausted) emit({ type: "delivery", agentId: agent.config.agentId,
       deliveryId: record.deliveryId, messageId: record.messageId, status: "error", reason: record.reason });
-    if (deferred.length) schedulePendingRetry(agent);
+    if (deferred.length) schedulePendingRetry(agent, { futureOnly: true });
   };
 
   // Production callers persist the canonical Inbox before calling deliver(). If a
